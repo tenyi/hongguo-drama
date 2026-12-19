@@ -13,6 +13,7 @@ import { PICTURE_MODES, normalizePictureMode } from '../playerDisplay.mjs';
 import { SHORTCUT_ACTIONS, adjustPlaybackRate, formatShortcut, ignoresPlaybackShortcut, readShortcuts, shortcutKey, subscribeShortcuts } from '../shortcuts';
 import CommunityPanel from './CommunityPanel';
 import SequelFinder from './SequelFinder';
+import SeasonSwitcher from './SeasonSwitcher';
 import NasDownload from './NasDownload';
 import CastPanel from './CastPanel';
 import VideoEnhancement, { usePlaybackGpuState, useVideoEnhancement } from './VideoEnhancement';
@@ -79,7 +80,7 @@ function requestMediaSync(media) {
  *  - 「边下边看」：下一集若还在下载，显示等待态并轮询，下完自动接上
  *  - 断点续播：按 series_id 记住看到第几集、第几秒
  */
-function Player({ target, onNavigate, onSeriesSelected, onFloatingChange, active = true, portrait = false, actionsHidden = false, episodesOpen = false, setEpisodesOpen, lightsOffEnabled: externalLightsEnabled, lightsDimmed: externalLightsDimmed, onToggleLightsOff: externalToggleLightsOff, immersive = false, reserveVerticalNavigation = false, onPlaybackStateChange, onPlaybackPausedChange, onPlaybackTransitionChange, episodeNavigatorRef, seriesLocked = false, onToggleSeriesLock }) {
+function Player({ target, onNavigate, onSeriesSelected, onFloatingChange, active = true, portrait = false, actionsHidden = false, episodesOpen = false, setEpisodesOpen, lightsOffEnabled: externalLightsEnabled, lightsDimmed: externalLightsDimmed, onToggleLightsOff: externalToggleLightsOff, immersive = false, reserveVerticalNavigation = false, onPlaybackStateChange, onPlaybackPausedChange, onPlaybackTransitionChange, onHoldSpeedChange, episodeNavigatorRef, seriesLocked = false, onToggleSeriesLock }) {
   useLanguage();
   const mobile = window.electronAPI.platform === 'android';
   const playbackGpu = usePlaybackGpuState();
@@ -88,6 +89,7 @@ function Player({ target, onNavigate, onSeriesSelected, onFloatingChange, active
   const enhancement = useVideoEnhancement(playbackGpu);
   const [shortcuts, setShortcuts] = useState(readShortcuts);
   const [showDanmakuControls, setShowDanmakuControls] = useState(false);
+  const [pureWatchMode, setPureWatchMode] = useState(false);
   useEffect(() => subscribeShortcuts(setShortcuts), []);
   const [playbackSettingSaving, setPlaybackSettingSaving] = useState(false);
   const playbackSettingPending = useRef(false);
@@ -192,9 +194,11 @@ function Player({ target, onNavigate, onSeriesSelected, onFloatingChange, active
   const [waitingFor, setWaitingFor] = useState(null); // 正在等待下载的集号
   const [toast, setToast] = useState(null);
   const [rateNotice, setRateNotice] = useState(null);
+  const [holdSpeedActive, setHoldSpeedActive] = useState(false);
   const [loading, setLoading] = useState(false);
   const [merging, setMerging] = useState(false);
   const [pickerOpen, setPickerOpen] = useState(false);   // 剧集选择面板
+  const [switchingSeasonId, setSwitchingSeasonId] = useState('');
   const [pickerQuery, setPickerQuery] = useState('');
 
   // 在线播放（按需流式或临时准备后缓存）
@@ -231,6 +235,7 @@ function Player({ target, onNavigate, onSeriesSelected, onFloatingChange, active
   const [decodeFailed, setDecodeFailed] = useState(false);    // 当前集解不出画面
   const [hardwareDecodeFailure, setHardwareDecodeFailure] = useState(null);
   const [playbackError, setPlaybackError] = useState('');
+  const [rotatingFingerprint, setRotatingFingerprint] = useState(false);
   const [playbackVersion, setPlaybackVersion] = useState(0);
   const [playbackRequested, setPlaybackRequested] = useState(false);
   const [compatCache, setCompatCache] = useState({ files: 0, bytes: 0 });
@@ -249,6 +254,10 @@ function Player({ target, onNavigate, onSeriesSelected, onFloatingChange, active
   const videoClickTimer = useRef(null);
   const episodeClickTimer = useRef(null);
   const fastForwardRef = useRef(null);
+  const touchHoldActiveRef = useRef(false);
+  const holdTransitionRef = useRef(false);
+  const keyboardActionsRef = useRef(null);
+  const isHoldSpeedEngaged = () => Boolean(fastForwardRef.current?.active || touchHoldActiveRef.current);
   const toastTimer = useRef(null);
   const rateNoticeTimer = useRef(null);
   const mergeRequestRef = useRef(false);
@@ -781,6 +790,7 @@ function Player({ target, onNavigate, onSeriesSelected, onFloatingChange, active
       if (Object.hasOwn(s, 'lights_off_mode')) setLocalLightsEnabled(!mobile && s.lights_off_mode === true);
       if (Object.hasOwn(s, 'background_compat_transcode')) setBgCompatTranscode(!mobile && s.background_compat_transcode === true);
       if (Object.hasOwn(s, 'show_danmaku_controls')) setShowDanmakuControls(s.show_danmaku_controls !== false);
+      if (Object.hasOwn(s, 'pure_watch_mode')) setPureWatchMode(s.pure_watch_mode === true);
       if (Object.hasOwn(s, 'auto_next_season')) setAutoNextSeason(s.auto_next_season !== false);
       if (Object.hasOwn(s, 'mouse_passthrough_key') && typeof s.mouse_passthrough_key === 'string') {
         setMousePassthroughKey(s.mouse_passthrough_key);
@@ -814,6 +824,7 @@ function Player({ target, onNavigate, onSeriesSelected, onFloatingChange, active
       if (!cancelled) {
         setDownloadQuality(normalizeSavedDownloadQuality(settings?.download_quality));
         setShowDanmakuControls(settings?.show_danmaku_controls !== false);
+        setPureWatchMode(settings?.pure_watch_mode === true);
         setAutoDelete(settings?.auto_delete_watched === true);
         setCacheNext(settings?.cache_next_episode !== false);
         setAutoCompat(settings?.compat_mode !== false);
@@ -1095,13 +1106,29 @@ function Player({ target, onNavigate, onSeriesSelected, onFloatingChange, active
   const videoSrc = !playbackRequested || compatProgress ? '' : lastVideoSrcRef.current;
 
   const mediaSource = `${videoSrc}|${softwareStream ? `software:${activeStreamExtension || 'mp4'}` : 'native'}`;
+  holdTransitionRef.current = automaticTransitionRef.current || holdingFrame || autoAdvancing;
+  const holdSpeedVisible = holdSpeedActive && (canPlay || holdingFrame);
   useEffect(() => {
-    if (!mobile || !canPlay || !playbackActive || !videoRef.current) return;
-    return bindTouchHoldSpeed(videoRef.current, changePlaybackRate, () => preferredRateRef.current);
-  }, [mobile, canPlay, playbackActive, mediaSource, changePlaybackRate]);
+    if (!playbackRequested && !canPlay && !holdingFrame) setHoldSpeedActive(false);
+  }, [playbackRequested, canPlay, holdingFrame]);
+  useEffect(() => {
+    onHoldSpeedChange?.(holdSpeedVisible);
+  }, [holdSpeedVisible, onHoldSpeedChange]);
+  useEffect(() => () => { onHoldSpeedChange?.(false); }, [onHoldSpeedChange]);
+  useEffect(() => {
+    if (!mobile || !playbackActive || !videoRef.current) return;
+    return bindTouchHoldSpeed(videoRef.current, changePlaybackRate, () => preferredRateRef.current, isActive => {
+      touchHoldActiveRef.current = isActive;
+      setHoldSpeedActive(isActive || Boolean(fastForwardRef.current?.active));
+      if (isActive) {
+        setRateNotice(null);
+        clearTimeout(rateNoticeTimer.current);
+      }
+    }, () => holdTransitionRef.current);
+  }, [mobile, playbackActive, softwareStream, changePlaybackRate]);
   const danmakuSource = useDanmakuSource();
   const visualActive = canPlay && (active || floatingPlayer.floating);
-  const danmakuActive = visualActive && showDanmakuControls;
+  const danmakuActive = visualActive && showDanmakuControls && !(typeof pureWatchMode === 'boolean' && pureWatchMode);
   const commentDanmaku = useCommentDanmaku({ seriesId: activeSeriesId, episodeId: current?.vid, active: danmakuActive && danmakuSource === 'comments' });
   const officialDanmaku = useOfficialDanmaku({ seriesId: activeSeriesId, vid: current?.vid, active: danmakuActive && danmakuSource === 'official', preferences: commentDanmaku });
   const danmaku = { ...(danmakuSource === 'official' ? officialDanmaku : commentDanmaku), sourceKind: danmakuSource, setSource: writeDanmakuSource };
@@ -1114,10 +1141,11 @@ function Player({ target, onNavigate, onSeriesSelected, onFloatingChange, active
     if (loading || !canPlay) return;
     const previous = lastLoadRef.current;
     lastLoadRef.current = { source: videoSrc, version: playbackVersion };
-    v.defaultPlaybackRate = playbackRateRef.current;
+    const targetRate = isHoldSpeedEngaged() ? 2 : playbackRateRef.current;
+    v.defaultPlaybackRate = targetRate;
     // 相同地址的显式重试不会触发 src 变更，用原生 load 重置媒体即可。
     if (previous?.source === videoSrc && previous.version !== playbackVersion) { v.src = videoSrc; v.load(); }
-    v.playbackRate = playbackRateRef.current;
+    v.playbackRate = targetRate;
   }, [loading, canPlay, videoSrc, playbackVersion, softwareStream]);
 
   useEffect(() => {
@@ -1340,6 +1368,10 @@ function Player({ target, onNavigate, onSeriesSelected, onFloatingChange, active
     const media = loadedMediaRef.current;
     const element = event.currentTarget;
     if (!activeRef.current || element.paused || media?.version !== mediaVersion.current || media.element !== element) return;
+    if (isHoldSpeedEngaged() && (element.playbackRate !== 2 || element.defaultPlaybackRate !== 2)) {
+      element.defaultPlaybackRate = 2;
+      element.playbackRate = 2;
+    }
     // 先记录“这一集真的播起来了”，不要因为 canPlay/playbackVersion 的 React 状态晚一拍
     // 就永久跳过预取和断点保存；下面的解码判定仍要求状态已经对齐。
     if (media.online) requestMediaSync(media);
@@ -1962,8 +1994,9 @@ function Player({ target, onNavigate, onSeriesSelected, onFloatingChange, active
     };
     loadedMediaRef.current = media;
     if (media.online) requestMediaSync(media);
-    v.defaultPlaybackRate = playbackRateRef.current;
-    v.playbackRate = playbackRateRef.current;
+    const targetRate = isHoldSpeedEngaged() ? 2 : playbackRateRef.current;
+    v.defaultPlaybackRate = targetRate;
+    v.playbackRate = targetRate;
     const requestedSeek = Math.max(0, Number(pendingSeekRef.current) || 0);
     const seekTo = seriesIntroSeekTime(requestedSeek, v.duration, skip.intro);
     if (seekTo > 0 && (!Number.isFinite(v.duration) || seekTo < v.duration - 3)) {
@@ -2024,7 +2057,19 @@ function Player({ target, onNavigate, onSeriesSelected, onFloatingChange, active
     clearTimeout(episodeClickTimer.current);
   }, [videoSrc, activeSeriesId]);
 
+  keyboardActionsRef.current = {
+    findNext,
+    findPrev,
+    goToEpisode,
+    changePlaybackRate,
+    showToast,
+    shortcuts,
+    toggleFullscreen,
+    reserveVerticalNavigation,
+  };
+
   // Capture handled keys before media controls; cancel keyup too so focused buttons cannot toggle twice.
+  // Keep action callbacks in a ref so episode switches never tear down an active hold-to-2x key press.
   useEffect(() => {
     if ((!active && !floatingPlayer.floating) || confirmAsk || mergeAsk || pickerOpen) return;
     const keyboardWindow = stageRef.current?.ownerDocument?.defaultView || window;
@@ -2032,7 +2077,7 @@ function Player({ target, onNavigate, onSeriesSelected, onFloatingChange, active
     const togglePlay = () => {
       const video = videoRef.current;
       if (!video) return;
-      if (video.paused) video.play().catch(() => showToast('暂时无法播放，请重试本集'));
+      if (video.paused) video.play().catch(() => keyboardActionsRef.current.showToast('暂时无法播放，请重试本集'));
       else video.pause();
     };
     const finishForward = (activate = false) => {
@@ -2040,31 +2085,47 @@ function Player({ target, onNavigate, onSeriesSelected, onFloatingChange, active
       if (!press) return;
       fastForwardRef.current = null;
       clearTimeout(press.timer);
-      if (press.active) changePlaybackRate(press.rate, false, false);
+      if (press.active) {
+        setHoldSpeedActive(touchHoldActiveRef.current);
+        if (!touchHoldActiveRef.current) keyboardActionsRef.current.changePlaybackRate(press.rate, false, false);
+      }
       else if (activate && press.action === 'play') togglePlay();
       else if (activate && press.action === 'forward' && videoRef.current) {
         const video = videoRef.current;
         const limit = Number.isFinite(video.duration) && video.duration > 0 ? video.duration : Infinity;
         try { video.currentTime = Math.min(limit, video.currentTime + 5); }
-        catch { showToast('暂时无法跳转，请稍后重试'); }
+        catch { keyboardActionsRef.current.showToast('暂时无法跳转，请稍后重试'); }
       }
     };
     const onKey = (event) => {
       const video = videoRef.current;
       if (!video || event.defaultPrevented || ignoresPlaybackShortcut(event.target, event.key)) return;
+      const {
+        findNext: nextFinder,
+        findPrev: prevFinder,
+        goToEpisode: switchEpisode,
+        changePlaybackRate: applyRate,
+        showToast: notifyToast,
+        shortcuts: activeShortcuts,
+        toggleFullscreen: toggleStageFullscreen,
+        reserveVerticalNavigation: reserveVertical,
+      } = keyboardActionsRef.current;
       const key = shortcutKey(event);
-      const action = SHORTCUT_ACTIONS.find(item => shortcuts[item.id] === key);
+      const action = SHORTCUT_ACTIONS.find(item => activeShortcuts[item.id] === key);
       if (!action) return;
-      if (reserveVerticalNavigation && (action.id === 'previous' || action.id === 'next')) return;
+      if (reserveVertical && (action.id === 'previous' || action.id === 'next')) return;
       event.preventDefault(); event.stopPropagation?.();
       held.add(event.code || event.key);
-      if (action.id === 'forward' || action.id === 'holdSpeed' || (action.id === 'play' && shortcuts.holdSpeed === key)) {
+      if (action.id === 'forward' || action.id === 'holdSpeed' || (action.id === 'play' && activeShortcuts.holdSpeed === key)) {
         if (!fastForwardRef.current && !event.repeat) {
           const press = { key: event.code || event.key, action: action.id, rate: playbackRateRef.current, active: false };
           fastForwardRef.current = press;
           press.timer = setTimeout(() => {
             press.active = true;
-            changePlaybackRate(2, true, false);
+            setHoldSpeedActive(true);
+            setRateNotice(null);
+            clearTimeout(rateNoticeTimer.current);
+            keyboardActionsRef.current.changePlaybackRate(2, false, false);
             if (press.action !== 'forward' && videoRef.current?.paused) togglePlay();
           }, 300);
         }
@@ -2077,14 +2138,14 @@ function Player({ target, onNavigate, onSeriesSelected, onFloatingChange, active
       } else if (action.id === 'forward' || action.id === 'backward') {
         const limit = Number.isFinite(video.duration) && video.duration > 0 ? video.duration : Infinity;
         try { video.currentTime = Math.max(0, Math.min(limit, video.currentTime + (action.id === 'forward' ? 5 : -5))); }
-        catch { showToast('暂时无法跳转，请稍后重试'); }
+        catch { notifyToast('暂时无法跳转，请稍后重试'); }
       } else if (action.id === 'previous' || action.id === 'next') {
-        const episode = action.id === 'previous' ? findPrev(index) : findNext(index);
-        if (episode) { goToEpisode(episode.vid_index); setAutoAdvancing(true); }
-        else showToast(action.id === 'previous' ? '已经是第一集' : '已经是最后一集');
+        const episode = action.id === 'previous' ? prevFinder(index) : nextFinder(index);
+        if (episode) { switchEpisode(episode.vid_index); setAutoAdvancing(true); }
+        else notifyToast(action.id === 'previous' ? '已经是第一集' : '已经是最后一集');
       } else if (action.id === 'autoNext') setAutoNext(!nextEnabled);
-      else if (action.id === 'fullscreen') toggleFullscreen();
-      else changePlaybackRate(adjustPlaybackRate(playbackRateRef.current, action.id, shortcuts.speedStep));
+      else if (action.id === 'fullscreen') toggleStageFullscreen();
+      else applyRate(adjustPlaybackRate(playbackRateRef.current, action.id, activeShortcuts.speedStep));
     };
     const onKeyUp = event => {
       if (!held.delete(event.code || event.key)) return;
@@ -2101,7 +2162,7 @@ function Player({ target, onNavigate, onSeriesSelected, onFloatingChange, active
       keyboardWindow.removeEventListener('blur', onBlur);
       finishForward();
     };
-  }, [active, floatingPlayer.floating, confirmAsk, mergeAsk, pickerOpen, findNext, findPrev, goToEpisode, changePlaybackRate, showToast, shortcuts, toggleFullscreen, reserveVerticalNavigation]);
+  }, [active, floatingPlayer.floating, confirmAsk, mergeAsk, pickerOpen]);
 
   const switchSeries = useCallback(async (sid, requestedIndex = 0, resume = false, autoplay = true) => {
     automaticTransitionRef.current = false;
@@ -2207,6 +2268,47 @@ function Player({ target, onNavigate, onSeriesSelected, onFloatingChange, active
         setActiveSeriesId('');
         setDetail(null);
       }
+    }
+  };
+
+  // 一键永久移除全部剧库记录（只取消登记并清理播放缓存，不删本地已下载文件）
+  const removeAllSeries = async () => {
+    const res = await window.electronAPI.forgetAllSeries?.({ clearCache: true }).catch(error => ({ success: false, error: error.message }));
+    if (!res || !res.success) {
+      showToast((res && res.error) || '清空剧库失败');
+      return;
+    }
+    showToast(res.count > 0 ? `已永久移除全部 ${res.count} 部剧库记录（本地文件保留）` : '当前剧库已为空');
+    await loadSeriesList();
+    refreshCacheInfo();
+    selectionVersion.current++;
+    selectedSeriesRef.current = '';
+    resetPlayback();
+    setActiveSeriesId('');
+    setDetail(null);
+    setPickerOpen(false);
+  };
+
+  // 在「我的剧库」内直接切换同系列的其他季
+  const switchToSeason = async (target) => {
+    const targetId = String(target?.series_id || '');
+    if (!targetId || targetId === String(activeSeriesId || '') || switchingSeasonId) return;
+    setSwitchingSeasonId(targetId);
+    try {
+      let result = await window.electronAPI.playSeries({ seriesId: targetId, vidIndex: 1 });
+      if (!result?.success && result?.code === 'SERIES_NOT_FOUND') {
+        const resolved = await window.electronAPI.searchResolve(targetId);
+        if (!resolved?.success) throw new Error(resolved?.error || '该季详情暂不可用');
+        const episode = resolved.data?.episodes?.find(item => !item.locked);
+        if (!episode) throw new Error('该季暂时没有可播放的分集');
+        result = await window.electronAPI.playSeries({ seriesId: targetId, vidIndex: episode.vid_index });
+      }
+      if (!result?.success) throw new Error(result?.error || '切换季数失败，请重试');
+      await loadSeriesList();
+    } catch (error) {
+      showToast(error.message || '切换季数失败，请重试');
+    } finally {
+      setSwitchingSeasonId('');
     }
   };
 
@@ -2637,6 +2739,7 @@ function Player({ target, onNavigate, onSeriesSelected, onFloatingChange, active
           onStopPlayback={stopPlayback}
           onDeleteDownloadedFiles={deleteDownloadedFiles}
           onRemoveSeries={removeSeries}
+          onRemoveAllSeries={removeAllSeries}
           onClearCache={clearCache}
           onClearCompatCache={clearCompatCache}
         />
@@ -2666,7 +2769,18 @@ function Player({ target, onNavigate, onSeriesSelected, onFloatingChange, active
           {pictureMode === 'ambient' && (
             <canvas ref={ambientCanvasRef} width={160} height={90} className="player-ambient-canvas" aria-hidden="true" />
           )}
-          {rateNotice !== null && <div className="player-rate-notice" role="status" aria-live="polite">{t(rateNotice)}×</div>}
+          {holdSpeedVisible && (
+            <div className="player-hold-speed-badge" role="status" aria-live="polite" aria-label={t('2 倍速播放中')}>
+              <span className="player-hold-speed-chevrons" aria-hidden="true">
+                <svg viewBox="0 0 16 12" width="12" height="9" fill="currentColor" stroke="currentColor" strokeWidth="1" strokeLinejoin="round">
+                  <polygon className="player-hold-speed-chevron player-hold-speed-chevron-1" points="2.2,2.4 7.4,6 2.2,9.6" />
+                  <polygon className="player-hold-speed-chevron player-hold-speed-chevron-2" points="8.4,2.4 13.6,6 8.4,9.6" />
+                </svg>
+              </span>
+              <span className="player-hold-speed-value">2×</span>
+            </div>
+          )}
+          {rateNotice !== null && !holdSpeedVisible && <div className="player-rate-notice" role="status" aria-live="polite">{t(rateNotice)}×</div>}
           <VideoElement
             {...(softwareStream ? { videoRef, onBeforeDestroy: () => persistPosition(true), extension: activeStreamExtension || 'mp4' } : { ref: videoRef })}
             crossOrigin="anonymous"
@@ -2701,6 +2815,13 @@ function Player({ target, onNavigate, onSeriesSelected, onFloatingChange, active
               const v = event.currentTarget;
               if (!canPlay || v !== videoRef.current || v.readyState === 0 || loadedMediaRef.current?.version !== mediaVersion.current) return;
               if (v.currentSrc && v.currentSrc !== videoSrc) return;
+              if (isHoldSpeedEngaged()) {
+                if (v.playbackRate !== 2 || v.defaultPlaybackRate !== 2) {
+                  v.defaultPlaybackRate = 2;
+                  v.playbackRate = 2;
+                }
+                return;
+              }
               if (v.playbackRate !== playbackRateRef.current) changePlaybackRate(v.playbackRate);
             }}
             onVolumeChange={(event) => {
@@ -2800,7 +2921,7 @@ function Player({ target, onNavigate, onSeriesSelected, onFloatingChange, active
           const owner = stageRef.current?.ownerDocument || document;
           if (owner.fullscreenElement) await owner.exitFullscreen();
           floatingPlayer.toggle();
-        }} onOpenSettings={onNavigate ? () => onNavigate('settings') : undefined} danmaku={showDanmakuControls ? danmaku : null} enhancement={enhancement} continuing={autoAdvancing && !playbackError && !decodeFailed} autoContinue={autoNext && !!findNext(currentIndex)} shortcuts={shortcuts} onToggleFullscreen={toggleFullscreen} portrait={portrait} windowFill={windowFill} onWindowFill={changeWindowFill} lightsOff={lightsDimmed} onToggleLightsOff={lightsOffEnabled ? toggleLightsOff : undefined} videoRef={videoRef} stageRef={stageRef} source={mediaSource} available={canPlay} immersive={immersive}
+        }} onOpenSettings={onNavigate ? () => onNavigate('settings') : undefined} danmaku={showDanmakuControls && !pureWatchMode ? danmaku : null} enhancement={enhancement} continuing={autoAdvancing && !playbackError && !decodeFailed} autoContinue={autoNext && !!findNext(currentIndex)} holdSpeedActive={holdSpeedVisible} shortcuts={shortcuts} onToggleFullscreen={toggleFullscreen} portrait={portrait} windowFill={windowFill} onWindowFill={changeWindowFill} lightsOff={lightsDimmed} onToggleLightsOff={lightsOffEnabled ? toggleLightsOff : undefined} videoRef={videoRef} stageRef={stageRef} source={mediaSource} available={canPlay} immersive={immersive}
           seriesSkip={seriesSkipSettings} onSeriesSkipChange={changeSeriesSkipSettings}
           seriesTitle={detail?.series_title} episodes={episodes} currentIndex={currentIndex} onEpisodeChange={goToEpisode}
           episodesOpen={episodesOpen} onOpenEpisodes={mobile ? () => setEpisodesOpen(true) : undefined}
@@ -2827,7 +2948,7 @@ function Player({ target, onNavigate, onSeriesSelected, onFloatingChange, active
           portraitFitted={portraitFitted}
           onFitPortraitWindow={!mobile && window.electronAPI?.fitPortraitWindow ? fitPortraitWindow : undefined}
           onSaveScreenshot={!mobile && window.electronAPI?.saveVideoScreenshot ? saveVideoScreenshot : undefined}
-          onSendDanmaku={/^[0-9]{6,30}$/.test(String(activeSeriesId)) && current?.vid && window.electronAPI?.publishAccountInteraction ? sendLiveDanmaku : undefined} />
+          onSendDanmaku={!pureWatchMode && /^[0-9]{6,30}$/.test(String(activeSeriesId)) && current?.vid && window.electronAPI?.publishAccountInteraction ? sendLiveDanmaku : undefined} />
         {nextSeasonPrompt && <div className="player-next-season-banner" role="status">
           <span>{t('本季已播完 · 发现下一季《{0}》', [nextSeasonPrompt.series_title])}</span>
           <div className="player-next-season-actions">
@@ -2835,20 +2956,37 @@ function Player({ target, onNavigate, onSeriesSelected, onFloatingChange, active
             <button type="button" className="btn btn-outline btn-sm" onClick={() => setNextSeasonPrompt(null)}>{t('暂不播放')}</button>
           </div>
         </div>}
-        {!canPlay && (
-          <div className={`player-placeholder${holdingFrame && !playbackError ? ' player-placeholder-over-frame' : ''}`} style={{ position: 'absolute', inset: 0, zIndex: 3 }}>
+        {!canPlay && (() => {
+          const activeOnlineLoading = !playbackError && onlineProgress && onlineProgress.vid && (!current || current.vid === onlineProgress.vid);
+          const compactLoading = activeOnlineLoading || (!playbackError && mobile && localFileUrl && !localUrl);
+          return (
+          <div className={`player-placeholder${holdingFrame && !playbackError ? ' player-placeholder-over-frame' : ''}${compactLoading ? ' player-placeholder-loading' : ''}`} style={{ position: 'absolute', inset: 0, zIndex: 3 }}>
             {t(playbackError ? (
               <><Film size={34} /><p role="alert">{t(playbackError)}</p><div className="player-placeholder-actions">
                 <button className="btn btn-primary" onClick={retryUserPlayback}>{t(current?.status === 'completed' ? '重试本集' : '重试本集（在线播放）')}</button>
                 {!mobile && String(detail?.series_id) === String(activeSeriesId) && !fallbackRef.current?.submitting && canChooseLocal(current, String(activeSeriesId)) && <button className="btn btn-outline" onClick={chooseLocalPlayback}>{t("播放已有本地文件")}</button>}
                 {current?.vid && <button className="btn btn-outline" onClick={() => startOnlinePlay(currentIndex, undefined, true)}>{t("重新连接片源")}</button>}
+                {current?.vid && window.electronAPI?.rotateDeviceFingerprint && <button className="btn btn-outline" disabled={rotatingFingerprint} onClick={async () => {
+                  if (rotatingFingerprint) return;
+                  setRotatingFingerprint(true);
+                  try {
+                    const res = await window.electronAPI.rotateDeviceFingerprint().catch(() => null);
+                    if (res?.success) showToast(t('已切换设备指纹为 {0}，正在重试', [res.profile?.label || '新设备']));
+                    startOnlinePlay(currentIndex, undefined, true);
+                  } finally {
+                    setRotatingFingerprint(false);
+                  }
+                }}>{t("切换设备指纹重试")}</button>}
                 {!mobile && current?.vid && !current.locked && (decodeFailed || current?.status === 'completed') && !fallbackRef.current?.submitting && <button className="btn btn-outline" onClick={() => startCompatPlay(currentIndex, true, true)}>{t("转码后播放")}</button>}
               </div></>
-            ) : immersive && onlineProgress && onlineProgress.vid && (!current || current.vid === onlineProgress.vid) ? null
-            : onlineProgress && onlineProgress.vid && (!current || current.vid === onlineProgress.vid) ? (
-              <>
-                <RefreshCw size={30} className="spin" />
-                <p>{t(onlineProgress.phase === 'preparing' ? '正在连接片源…' : onlineProgress.phase === 'queued' ? '等待其他视频转换完成…' : onlineProgress.phase === 'transcoding' ? '正在转换为可播放格式…' : onlineProgress.phase === 'decrypting' ? '正在准备播放…' : '正在缓冲在线播放…')}</p>
+            ) : immersive && activeOnlineLoading ? null
+            : activeOnlineLoading ? (
+              <div className="player-loading-indicator player-loading-card" role="status">
+                <div className="player-loading-head">
+                  <RefreshCw size={15} className="spin" />
+                  <p>{t(onlineProgress.phase === 'preparing' ? '正在连接片源…' : onlineProgress.phase === 'queued' ? '等待其他视频转换完成…' : onlineProgress.phase === 'transcoding' ? '正在转换为可播放格式…' : onlineProgress.phase === 'decrypting' ? '正在准备播放…' : '正在缓冲在线播放…')}</p>
+                  <button type="button" className="player-loading-cancel" onClick={() => stopPlayback()}>{t("取消播放")}</button>
+                </div>
                 {!['preparing', 'queued'].includes(onlineProgress.phase) && <div className="player-wait-bar">
                   <div className="player-wait-fill" style={{ width: `${onlineProgress.percent || 0}%` }} />
                 </div>}
@@ -2858,10 +2996,9 @@ function Player({ target, onNavigate, onSeriesSelected, onFloatingChange, active
                   {onlineProgress.bytesPerSecond > 0 && onlineProgress.phase === 'downloading' ? ` · ${(onlineProgress.bytesPerSecond / 1048576).toFixed(1)} MB/s` : ''}
                   {t(' · 不写入下载目录')}
                 </span>
-                <button className="btn btn-outline" onClick={() => stopPlayback()}>{t("取消播放")}</button>
-              </>
+              </div>
             ) : mobile && localFileUrl && !localUrl ? (
-              <><RefreshCw size={30} className="spin" /><p>{t("正在读取本机视频…")}</p></>
+              <div className="player-loading-indicator" role="status"><RefreshCw size={15} className="spin" /><p>{t("正在读取本机视频…")}</p></div>
             ) : waitingFor != null ? (
               <>
                 <RefreshCw size={30} className="spin" />
@@ -2910,12 +3047,15 @@ function Player({ target, onNavigate, onSeriesSelected, onFloatingChange, active
               </>
             ))}
           </div>
-        )}
+          );
+        })()}
 
         {!immersive && canPlay && holdingFrame && frameWaiting && !mediaBuffering && !compatProgress && !decodeFailed && (
-          <div className="compat-overlay" role="status">
-            <Film size={26} />
-            <p>{t(softwareStream && videoRef.current?.paused ? '已暂停，继续播放后显示新画面' : '正在等待新画面…')}</p>
+          <div className="player-loading-indicator player-loading-floating player-loading-card" role="status">
+            <div className="player-loading-head">
+              <Film size={16} />
+              <p>{t(softwareStream && videoRef.current?.paused ? '已暂停，继续播放后显示新画面' : '正在等待新画面…')}</p>
+            </div>
             <div className="player-placeholder-actions">
               {softwareStream && videoRef.current?.paused && <button className="btn btn-primary"
                 onClick={() => videoRef.current?.play().catch(() => showToast('暂时无法播放，请重试本集'))}>{t("继续播放")}</button>}
@@ -2926,9 +3066,10 @@ function Player({ target, onNavigate, onSeriesSelected, onFloatingChange, active
         )}
 
         {!immersive && canPlay && mediaBuffering && !compatProgress && (
-          <div className="compat-overlay" role="status">
-            <RefreshCw size={26} className="spin" /><p>{t("正在加载视频…")}</p>
-            <button className="btn btn-outline" onClick={() => stopPlayback()}>{t("取消播放")}</button>
+          <div className="player-loading-indicator player-loading-floating" role="status">
+            <RefreshCw size={15} className="spin" />
+            <p>{t("正在加载视频…")}</p>
+            <button type="button" className="player-loading-cancel" onClick={() => stopPlayback()}>{t("取消播放")}</button>
           </div>
         )}
 
@@ -3034,6 +3175,17 @@ function Player({ target, onNavigate, onSeriesSelected, onFloatingChange, active
       <div className="player-tips">{t("快捷键：")}{SHORTCUT_ACTIONS.map(action => `${formatShortcut(shortcuts[action.id], t)} ${t(action.label)}`).join(' · ')}{t("。可在设置中更改。")}<br />
         <b>{t("未锁定的灰色分集点一下即可在线播放")}</b>{t("（不保存到下载目录）；双击才加入下载队列。 连播时遇到未下载的集会自动转在线播放。")}</div>
 
+      {!actionsHidden && (
+        <SeasonSwitcher
+          seriesId={activeSeriesId}
+          active={active && !actionsHidden}
+          switchingId={switchingSeasonId}
+          hintText="共 {0} 季，点击直接切换播放"
+          variant="section"
+          onSelectSeason={switchToSeason}
+        />
+      )}
+
       <div className="player-management" id="player-management" ref={downloadToolsRef} hidden={actionsHidden}>
         <h3 id="player-download-heading">{t("下载清晰度")}</h3>
         <div className="player-management-actions">
@@ -3075,7 +3227,7 @@ function Player({ target, onNavigate, onSeriesSelected, onFloatingChange, active
 
       <div className="player-footer" hidden={actionsHidden}>
         {!mobile && <CastPanel seriesId={activeSeriesId} episode={current} title={detail?.series_title} videoRef={videoRef} />}
-        {/^[0-9]{6,30}$/.test(String(activeSeriesId)) ? (
+        {!pureWatchMode && /^[0-9]{6,30}$/.test(String(activeSeriesId)) ? (
           <CommunityPanel seriesId={activeSeriesId} episodeId={current?.vid} title={detail?.series_title || ''} cover={detail?.cover || ''}
             trailingAction={<NasDownload seriesId={activeSeriesId} quality={downloadQuality} disabled={qualityLoading} />}>
             <SequelFinder seriesId={activeSeriesId} active={active && !actionsHidden} />

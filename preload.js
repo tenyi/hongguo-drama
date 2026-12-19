@@ -129,6 +129,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
   searchWindowShow: (visible, sourceUrl) => ipcRenderer.invoke('search-window-show', visible, sourceUrl),
   getSeriesList: (options) => ipcRenderer.invoke('get-series-list', options),
   forgetSeries: (seriesId, options) => ipcRenderer.invoke('forget-series', seriesId, options),
+  forgetAllSeries: (options) => ipcRenderer.invoke('forget-all-series', options),
   removeWatchHistory: (seriesId) => ipcRenderer.invoke('remove-watch-history', seriesId),
   cleanupWatchedEpisode: (seriesId, vidIndex) => ipcRenderer.invoke('cleanup-watched-episode', seriesId, vidIndex),
   removeSeries: (seriesId) => ipcRenderer.invoke('remove-series', seriesId),
@@ -223,6 +224,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
 
   // 红果账号
   setProgressSync: (accountId, enabled) => ipcRenderer.invoke('set-progress-sync', accountId, enabled),
+  uploadLocalHistory: (accountId) => ipcRenderer.invoke('upload-local-history', accountId),
   onAccountProgress: (cb) => {
     const listener = (_event, data) => cb(data);
     ipcRenderer.on('account-progress', listener);
@@ -324,6 +326,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
   // 一键诊断、修复、断链重连与 SQLite 待同步队列
   relinkDownloads: (customDir) => ipcRenderer.invoke('relink-downloads', customDir),
   diagnoseLocalPlay: () => ipcRenderer.invoke('diagnose-local-play'),
+  rotateDeviceFingerprint: () => ipcRenderer.invoke('rotate-device-fingerprint'),
   fixLoopbackProxy: () => ipcRenderer.invoke('fix-loopback-proxy'),
   openFirewallSettings: () => ipcRenderer.invoke('open-firewall-settings'),
   getHevcCache: () => ipcRenderer.invoke('hevc-cache-get'),
