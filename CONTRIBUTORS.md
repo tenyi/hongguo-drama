@@ -1,6 +1,15 @@
 <!-- 9.8 released; historical credits retained. -->
 # 贡献者与问题反馈致谢
 
+## 10.2.2 社区贡献致谢（2026-12-22）
+
+- **[@Tsing-duan](https://github.com/Tsing-duan)**：提交 [PR #289](https://github.com/jackotom/hongguo-drama/pull/289)，为桌面端「多集合一」新增兼容分集连续音画临时拼接播放（保留原视频帧并按需统一 MP4 时间刻度、平滑音频淡入淡出对齐消除切集停顿与爆音、原集进度与时间轴弹幕换算及组末清理报告），并附完整回归校验；合并记录保留其原始提交。
+
+## 10.2.1 社区贡献与问题反馈致谢（2026-12-22）
+
+- **[@Tsing-duan](https://github.com/Tsing-duan)**：提交 [PR #288](https://github.com/jackotom/hongguo-drama/pull/288)，为桌面端播放器新增「多集合一」功能（按剧记忆每组集数、组内连续播放与分段拖动、磁盘临时文件预缓存与组末按已看清理），并附完整回归校验；合并记录保留其原始提交。
+- **[@williamlv](https://github.com/williamlv)**：在 [Issue #257](https://github.com/jackotom/hongguo-drama/issues/257) 及时反馈代理虚拟网卡（TUN）+ Fake-IP 模式下直连播放触发非公网地址校验拦截的问题。
+
 ## 10.0.3 社区贡献与问题反馈致谢（2026-12-19）
 
 - **[@whieeeeee](https://github.com/whieeeeee)**：提交 [PR #276](https://github.com/jackotom/hongguo-drama/pull/276)（修复观看记录集数与播放进度滞后）、[PR #277](https://github.com/jackotom/hongguo-drama/pull/277)（统一播放器控制栏弹出面板视觉框架并修复更多选项横向溢出）、[PR #278](https://github.com/jackotom/hongguo-drama/pull/278)（关闭弹幕时隐藏发送弹幕输入框）与 [PR #279](https://github.com/jackotom/hongguo-drama/pull/279)（移除视频层上方 `backdrop-filter` 避免自动 HDR 画面闪动），并附完整回归校验；合并记录保留其全部原始提交。

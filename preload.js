@@ -10,6 +10,11 @@ contextBridge.exposeInMainWorld('electronAPI', {
     ipcRenderer.on('text-export-done', listener);
     return () => ipcRenderer.removeListener('text-export-done', listener);
   },
+  onTextExportProgress: cb => {
+    const listener = (_event, data) => cb(data);
+    ipcRenderer.on('text-export-progress', listener);
+    return () => ipcRenderer.removeListener('text-export-progress', listener);
+  },
   setStealthMode: enabled => ipcRenderer.invoke('set-stealth-mode', enabled),
   getWindowOpacity: () => ipcRenderer.invoke('get-window-opacity'),
   setWindowOpacity: value => ipcRenderer.invoke('set-window-opacity', value),
@@ -81,6 +86,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
   },
   checkAppUpdate: () => ipcRenderer.invoke('check-app-update'),
   openAppUpdate: () => ipcRenderer.invoke('open-app-update'),
+  openDownloadPage: () => ipcRenderer.invoke('open-download-page'),
   getAppUpdateState: () => ipcRenderer.invoke('get-app-update-state'),
   downloadAppUpdate: () => ipcRenderer.invoke('download-app-update'),
   cancelAppUpdate: () => ipcRenderer.invoke('cancel-app-update'),
@@ -109,6 +115,10 @@ contextBridge.exposeInMainWorld('electronAPI', {
   // 红果解析与下载
   hongguoResolve: (input) => ipcRenderer.invoke('hongguo-resolve', input),
   hongguoDownloadBatch: (payload) => ipcRenderer.invoke('hongguo-download-batch', payload),
+  exportDanmakuOnly: (payload) => ipcRenderer.invoke('export-danmaku-only', payload),
+  pauseTextExport: (requestId) => ipcRenderer.invoke('pause-text-export', requestId),
+  resumeTextExport: (requestId) => ipcRenderer.invoke('resume-text-export', requestId),
+  cancelTextExport: (requestId) => ipcRenderer.invoke('cancel-text-export', requestId),
   downloadSeriesToNas: (seriesId, quality, options) => ipcRenderer.invoke('download-series-to-nas', seriesId, quality, options),
   onNasExportDone: cb => {
     const listener = (_event, data) => cb(data);
@@ -157,6 +167,8 @@ contextBridge.exposeInMainWorld('electronAPI', {
   // 兼容模式（HEVC -> H.264 转码，解决「黑屏有声」）
   transcodeForPlayback: (payload) => ipcRenderer.invoke('transcode-for-playback', payload),
   promoteTranscodeForPlayback: (payload) => ipcRenderer.invoke('promote-transcode-for-playback', payload),
+  prepareGroupMovie: payload => ipcRenderer.invoke('prepare-group-movie', payload),
+  releaseGroupMovie: id => ipcRenderer.invoke('release-group-movie', id),
   checkCompatCache: (payload) => ipcRenderer.invoke('check-compat-cache', payload),
   cancelTranscodeForPlayback: (payload) => ipcRenderer.invoke('cancel-transcode-for-playback', payload),
   compatCacheStatus: () => ipcRenderer.invoke('compat-cache-status'),
@@ -198,10 +210,14 @@ contextBridge.exposeInMainWorld('electronAPI', {
   getSeriesProgress: () => ipcRenderer.invoke('get-series-progress'),
   warmSeriesProgress: (seriesId) => ipcRenderer.invoke('warm-series-progress', seriesId),
   getSeriesEpisodes: (seriesId) => ipcRenderer.invoke('get-series-episodes', seriesId),
-  downloadSingleEpisode: (seriesId, vidIndex, quality) =>
-    ipcRenderer.invoke('download-single-episode', seriesId, vidIndex, quality),
-  downloadFollowingEpisodes: (seriesId, vidIndex, quality) =>
-    ipcRenderer.invoke('download-following-episodes', seriesId, vidIndex, quality),
+  downloadSingleEpisode: (seriesId, vidIndex, quality, options) =>
+    options === undefined
+      ? ipcRenderer.invoke('download-single-episode', seriesId, vidIndex, quality)
+      : ipcRenderer.invoke('download-single-episode', seriesId, vidIndex, quality, options),
+  downloadFollowingEpisodes: (seriesId, vidIndex, quality, options) =>
+    options === undefined
+      ? ipcRenderer.invoke('download-following-episodes', seriesId, vidIndex, quality)
+      : ipcRenderer.invoke('download-following-episodes', seriesId, vidIndex, quality, options),
   savePlaybackPosition: (seriesId, vidIndex, currentTime, metadata) =>
     ipcRenderer.invoke('save-playback-position', seriesId, vidIndex, currentTime, metadata),
   getPlaybackPosition: (seriesId) => ipcRenderer.invoke('get-playback-position', seriesId),
@@ -314,6 +330,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
   setEpisodePanelOpen: (value) => ipcRenderer.invoke('set-episode-panel-open', value),
   getSettings: () => ipcRenderer.invoke('get-settings'),
   saveSettings: (settings) => ipcRenderer.invoke('save-settings', settings),
+  detectHardwareEncoders: (options) => ipcRenderer.invoke('detect-hardware-encoders', options),
   onStorageError: (cb) => {
     const listener = (_e, data) => cb(data);
     ipcRenderer.on('storage-error', listener);
@@ -354,6 +371,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
   retryTask: (taskId) => ipcRenderer.invoke('retry-task', taskId),
   retryTasks: (taskIds) => ipcRenderer.invoke('retry-tasks', taskIds),
   openFolder: (taskId) => ipcRenderer.invoke('open-folder', taskId),
+  openExportFolder: (dirPath) => ipcRenderer.invoke('open-export-folder', dirPath),
   showInFolder: (filePath) => ipcRenderer.invoke('show-in-folder', filePath),
   openEpisodeExternal: (seriesId, vidIndex) => ipcRenderer.invoke('open-episode-external', seriesId, vidIndex),
 
