@@ -33,6 +33,7 @@ let playbackV8Probe = null;
 const V8_EMPTY_COOLDOWN_MS = 60 * 1000;
 const VIDEO_API = 'https://api5-normal-sinfonlineb.fqnovel.com/novel/player/multi_video_model/v1/';
 const VIDEO_DETAIL_API = 'https://api5-normal-sinfonlineb.fqnovel.com/novel/player/video_detail/v1/';
+const SINGLE_TAB_API = 'https://api5-normal-sinfonlinea.fqnovel.com/reading/bookapi/video_tab/video_model/v1/';
 const VIDEO_TAB_API = 'https://api5-normal-sinfonlineb.fqnovel.com/reading/bookapi/video_tab/multi_video_model/v1/';
 const PLAYER_API = 'https://api5-normal-sinfonlineb.fqnovel.com/novel/player/multi_video_model/player/v1';
 const PRELOAD_API = 'https://reading.snssdk.com/novel/player/multi_video_model/preload/v1';
@@ -341,7 +342,7 @@ function preloadRequest(identity, videoId, contentType = '1004', routeId = 'prel
             channel: 'update_64', device_platform: 'android', device_type: fp.device_type,
             device_brand: fp.device_brand, os_version: fp.os_version, os_api: fp.os_api, ac: 'wifi', language: 'zh',
             host_abi: 'arm64-v8a', iid: identity.iid, cdid: identity.cdid, device_id: identity.device_id,
-        }, body, { ...route, headers: { 'User-Agent': buildProfileUserAgent(identity, '74532'), ...(route.headers || {}) } }, { field21: 312 });
+        }, body, { ...route, headers: { 'User-Agent': buildProfileUserAgent(identity, '74532'), ...(route.headers || {}) } });
 }
 
 function videoTabRequest(identity, videoId, routeId = 'video_tab', defaultAuth = 'player', host = '') {
@@ -359,16 +360,72 @@ function videoTabRequest(identity, videoId, routeId = 'video_tab', defaultAuth =
         parsed.hostname = cleanHost;
         apiUrl = checkedUrl(parsed.href, ['fqnovel.com', 'snssdk.com']);
     }
+    return tabRequest(identity, videoId, apiUrl, route);
+}
+
+function tabRequest(identity, videoId, apiUrl, route) {
+    const single = apiUrl === SINGLE_TAB_API;
     const signed = signedRoute(apiUrl, {
             aid: '8662', app_name: 'novelread', version_code: '74332', version_name: '7.4.3.32',
             channel: 'vivo_8662_64', device_platform: 'android', device_type: 'PGT-AN10',
             os_version: '12', update_version_code: '74332',
             iid: identity.iid, cdid: identity.cdid, device_id: identity.device_id,
             video_id: String(videoId), video_id_type: '0', device_level: '1',
-            need_all_video_definition: '1', need_mp4_align: '0', use_os_player: '0',
+            need_all_video_definition: single ? 'true' : '1',
+            need_mp4_align: single ? 'false' : '0', use_os_player: single ? 'false' : '0',
             video_platform: '1024', source: '0', from_video_id: '',
         }, null, route, { method: 'GET', userAgent: buildProfileUserAgent(identity, '74332') });
     return { ...signed, body: null, method: 'GET' };
+}
+
+// Only extend the built-in policy. A custom endpoint or a newer policy owns its route order.
+function canTrySingleEpisode() {
+    const tab = sourcePolicy.route('video_tab');
+    return sourcePolicy.getPolicy().revision <= 1 && tab?.enabled !== false
+        && (!tab?.url || tab.url === VIDEO_TAB_API) && tab?.auth !== 'none';
+}
+
+// Android v0.9.3 returns data.video_model for a single episode (object, JSON or Base64 JSON).
+async function fetchSingleEpisodeModel(identity, vid, deadline, signal, request = requestJson) {
+    throwIfAborted(signal);
+    const route = tabRequest(identity, vid, SINGLE_TAB_API, { auth: 'player' });
+    const fields = ['vid', 'episode_id', 'video_id'];
+    const response = await request(route.url, {
+        method: route.method, headers: route.headers, preserveLargeIntegerFields: fields,
+    }, deadline, signal);
+    throwIfAborted(signal);
+    const data = response?.data;
+    let model = data?.video_model;
+    if (typeof model === 'string') {
+        const text = model.trim();
+        const json = text.startsWith('{') ? text : Buffer.from(text, 'base64').toString('utf8');
+        model = jsonBody(preserveLargeJsonIntegers(json, fields));
+    }
+    for (const row of [response, data, model]) {
+        const businessCode = Number(row?.code || row?.Code || 0);
+        if (businessCode !== 0) {
+            throw Object.assign(new Error('App 接口暂未提供本集播放信息'), {
+                code: 'BUSINESS_REJECTED',
+                businessCode,
+            });
+        }
+        if ([row?.can_play, row?.has_permission].some(flag => /^(false|0)$/i.test(String(flag)))) {
+            throw Object.assign(new Error('App 接口暂未提供本集播放信息'), { code: 'BUSINESS_REJECTED' });
+        }
+        // Non-numeric video_id is a media identifier, not an episode ID.
+        const rawVideoId = row?.video_id == null ? '' : String(row.video_id).trim();
+        const numericVideoId = /^[1-9]\d*$/.test(rawVideoId) ? rawVideoId : null;
+        if ([row?.vid, row?.episode_id, numericVideoId].some(id => {
+            const text = id == null ? '' : String(id).trim();
+            return text && text !== '0' && text !== vid;
+        })) {
+            throw Object.assign(new Error('返回的分集编号与请求不符'), { code: 'INVALID_RESPONSE' });
+        }
+    }
+    if (!model || typeof model !== 'object' || Array.isArray(model)) {
+        throw Object.assign(new Error('单集播放信息无效'), { code: data?.video_model ? 'INVALID_RESPONSE' : 'MISSING_MODEL' });
+    }
+    return model;
 }
 
 function parseSearchInteger(value) {
@@ -965,7 +1022,10 @@ async function fetchAppPlayUrlFresh(vid, options) {
             successfulRoute = routeCandidate.id;
             break;
         }
-        if (!response || !model) {
+        if (!model && lastError?.code === 'EMPTY_RESPONSE' && canTrySingleEpisode() && Date.now() < deadline) {
+            model = await fetchSingleEpisodeModel(identity, vid, deadline, signal);
+        }
+        if (!model) {
             throw lastError || Object.assign(new Error('App 接口返回空响应（HTTP 200），原因尚未确认'), {
                 code: 'EMPTY_RESPONSE', status: 200, emptyResponse: true,
             });
@@ -1234,7 +1294,7 @@ function videoDetailRequest(identity, seriesId, host = '', auth = 'player') {
         channel: 'update_64', device_platform: 'android', device_type: fp.device_type,
         device_brand: fp.device_brand, os_version: fp.os_version, os_api: fp.os_api, ac: 'wifi', language: 'zh',
         host_abi: 'arm64-v8a', iid: identity.iid, cdid: identity.cdid, device_id: identity.device_id,
-    }, body, { auth, headers: { 'User-Agent': buildProfileUserAgent(identity, '74532') } }, auth === 'v5' ? { field21: 312 } : {});
+    }, body, { auth, headers: { 'User-Agent': buildProfileUserAgent(identity, '74532') } });
 }
 
 function safeDetailCover(value) {
@@ -1370,6 +1430,7 @@ async function fetchAppEpisodeList(seriesId, options = {}) {
     };
 }
 
+const RACE_POLICY_ROUTES = new Set(['preload_current', 'video_tab', 'player_b', 'player_a', 'model_0', 'model_1', 'legacy']);
 function buildRaceRequest(kind, identity, vid, contentType = '1004', host = '', batchVids = null) {
     const cleanHost = str(host).toLowerCase();
     const withHost = (baseUrl) => {
@@ -1378,31 +1439,42 @@ function buildRaceRequest(kind, identity, vid, contentType = '1004', host = '', 
         parsed.hostname = cleanHost;
         return checkedUrl(parsed.href, ['fqnovel.com', 'snssdk.com']);
     };
+    const routeId = RACE_POLICY_ROUTES.has(kind) ? kind : ({
+        preload: 'preload_current', player: 'player_b', model: 'model_0', legacy: 'legacy',
+    }[kind] || 'video_tab');
+    const policy = sourcePolicy.getPolicy();
+    const configured = sourcePolicy.route(routeId) || {};
+    const policyRoute = configured && policy.revision <= 1 && routeId === 'video_tab' && configured.auth === 'v5'
+        ? { ...configured, auth: 'player' } : configured;
+    const routeWith = (defaults) => {
+        const route = { ...defaults, ...policyRoute };
+        return { ...route, url: withHost(route.url || defaults.url) };
+    };
     const vidList = Array.isArray(batchVids) && batchVids.length > 0
         ? [...new Set([String(vid), ...batchVids.map(v => String(v || '').trim()).filter(v => /^\d{1,30}$/.test(v))])].slice(0, 8)
         : [String(vid)];
-    if (kind === 'preload') {
-        const base = withHost(PRELOAD_API);
-        const payload = JSON.stringify({
+    if (routeId === 'preload_current') {
+        const route = routeWith({ auth: 'v5', url: PRELOAD_API });
+        const payload = JSON.stringify(applyBodyOverrides({
             biz_param: { detail_page_version: 0, device_level: 2, disable_digg_stat: false,
                 disable_video_relate_book: false, need_all_video_definition: true, need_mp4_align: false,
                 use_os_player: false, use_server_dns: false, video_platform: 1024 },
             mixed_video_id_map: { [contentType]: vidList },
             dr_scene: 'preload',
-        });
+        }, route.body));
         const body = gzipSync(Buffer.from(payload));
         const fp = identityProfileParams(identity);
-        return signedRoute(base, {
+        return signedRoute(route.url, {
             aid: '8662', app_name: 'novelread', version_code: '74532', version_name: '7.4.5.32',
             update_version_code: '74532', manifest_version_code: '74532', os: 'android', ssmix: 'a',
             channel: 'update_64', device_platform: 'android', device_type: fp.device_type,
             device_brand: fp.device_brand, os_version: fp.os_version, os_api: fp.os_api, ac: 'wifi', language: 'zh',
             host_abi: 'arm64-v8a', iid: identity.iid, cdid: identity.cdid, device_id: identity.device_id,
-        }, body, { auth: 'v5', headers: { 'user-agent': buildProfileUserAgent(identity, '74532') } }, { field21: 312 });
+        }, body, { ...route, headers: { 'user-agent': buildProfileUserAgent(identity, '74532'), ...(route.headers || {}) } });
     }
-    if (kind === 'video_tab') {
-        const base = withHost(VIDEO_TAB_API);
-        const signed = signedRoute(base, {
+    if (routeId === 'video_tab') {
+        const route = routeWith({ auth: 'player', url: VIDEO_TAB_API });
+        const signed = signedRoute(route.url, {
             aid: '8662', app_name: 'novelread', version_code: '74332', version_name: '7.4.3.32',
             channel: 'vivo_8662_64', device_platform: 'android', device_type: 'PGT-AN10',
             os_version: '12', update_version_code: '74332',
@@ -1410,25 +1482,54 @@ function buildRaceRequest(kind, identity, vid, contentType = '1004', host = '', 
             video_id: String(vid), video_id_type: '0', device_level: '1',
             need_all_video_definition: '1', need_mp4_align: '0', use_os_player: '0',
             video_platform: '1024', source: '0', from_video_id: '',
-        }, null, { auth: 'player' }, { method: 'GET', userAgent: buildProfileUserAgent(identity, '74332') });
+        }, null, { ...route, headers: { 'user-agent': buildProfileUserAgent(identity, '74332'), ...(route.headers || {}) } }, {
+            method: 'GET', userAgent: buildProfileUserAgent(identity, '74332'),
+        });
         return { ...signed, body: null, method: 'GET' };
     }
-    if (kind === 'model') {
-        const base = withHost(MODEL_APIS[0]);
-        return playbackModelRequest(identity, vid, base, contentType, 'model_0');
+    if (routeId.startsWith('model_')) {
+        const route = routeWith({ auth: 'v5', url: MODEL_APIS[0] });
+        const payload = JSON.stringify(applyBodyOverrides({
+            biz_param: { detail_page_version: 0, device_level: 3, disable_digg_stat: false, from_video_id: '',
+                need_all_video_definition: true, need_mp4_align: false, source: 9, use_os_player: false,
+                use_server_dns: false, video_platform: 3 },
+            content_type: Number(contentType),
+            video_id: String(vid),
+        }, route.body));
+        const body = gzipSync(Buffer.from(payload));
+        return signedRoute(route.url, {
+            aid: '8662', app_name: 'novelread', version_code: '74332', version_name: '7.4.3.32',
+            channel: 'vivo_8662_64', device_platform: 'android', device_type: 'PGT-AN10', os_version: '12',
+            update_version_code: '74332', iid: identity.iid, cdid: identity.cdid, device_id: identity.device_id,
+        }, body, { ...route, headers: { 'user-agent': buildProfileUserAgent(identity, '74332'), ...(route.headers || {}) } });
     }
-    const base = withHost(PLAYER_API);
-    const payload = JSON.stringify({
+    if (routeId === 'legacy') {
+        const route = routeWith({ auth: 'player', url: VIDEO_API });
+        const payload = JSON.stringify(applyBodyOverrides({
+            biz_param: { detail_page_version: 0, device_level: 1, disable_digg_stat: false, disable_video_relate_book: false, need_all_video_definition: true, need_mp4_align: false, use_os_player: false, use_server_dns: false, video_platform: 1024 },
+            mixed_video_id_map: { [contentType]: vidList },
+            dr_scene: 'player',
+        }, route.body));
+        const body = gzipSync(Buffer.from(payload));
+        const fp = identityProfileParams(identity);
+        return signedRoute(route.url, {
+            ...PLAYBACK_DEVICE, ...fp, iid: identity.iid, cdid: identity.cdid, device_id: identity.device_id,
+        }, body, { ...route, headers: { 'user-agent': buildProfileUserAgent(identity, '74332'), ...(route.headers || {}) } }, {
+            userAgent: buildProfileUserAgent(identity, '74332'),
+        });
+    }
+    const route = routeWith({ auth: 'v5', url: PLAYER_API });
+    const payload = JSON.stringify(applyBodyOverrides({
         biz_param: { detail_page_version: 0, device_level: 1, disable_digg_stat: false, disable_video_relate_book: false, need_all_video_definition: true, need_mp4_align: false, use_os_player: false, use_server_dns: false, video_platform: 1024 },
         mixed_video_id_map: { [contentType]: vidList },
         dr_scene: 'player',
-    });
+    }, route.body));
     const body = gzipSync(Buffer.from(payload));
-    return signedRoute(base, {
+    return signedRoute(route.url, {
         aid: '8662', app_name: 'novelread', version_code: '74332', version_name: '7.4.3.32',
         channel: 'vivo_8662_64', device_platform: 'android', device_type: 'PGT-AN10', os_version: '12',
         update_version_code: '74332', iid: identity.iid, cdid: identity.cdid, device_id: identity.device_id,
-    }, body, { auth: 'v5' });
+    }, body, { ...route, headers: { 'user-agent': buildProfileUserAgent(identity, '74332'), ...(route.headers || {}) } });
 }
 
 async function resolveAppPlayModel(model, vid, options = {}, deadline = Date.now() + 10000, signal) {
@@ -1520,4 +1621,4 @@ async function resolveAppPlayModel(model, vid, options = {}, deadline = Date.now
     }
 }
 
-module.exports = { fetchAppPlayUrl, fetchAppEpisodeList, buildRaceRequest, resolveAppPlayModel, resetPlaybackState, jsonBody, signedSearchRequest, signedMetadataRequest, signedAccountRequest, signedPassportRequest, PASSPORT_HOSTS, parseSearchInteger, preserveLargeJsonIntegers, requestJson, SEARCH_API, SEARCH_UA };
+module.exports = { canTrySingleEpisode, fetchSingleEpisodeModel, fetchAppPlayUrl, fetchAppEpisodeList, buildRaceRequest, resolveAppPlayModel, resetPlaybackState, jsonBody, signedSearchRequest, signedMetadataRequest, signedAccountRequest, signedPassportRequest, PASSPORT_HOSTS, parseSearchInteger, preserveLargeJsonIntegers, requestJson, SEARCH_API, SEARCH_UA };
