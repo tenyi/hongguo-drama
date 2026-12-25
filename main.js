@@ -18,9 +18,33 @@ if (IS_PREVIEW) {
     app.setPath('userData', path.join(app.getPath('appData'), 'hongguo-experience-preview'));
   }
 }
+let pendingProtocolUrl = '';
+// Native dialogs are drawn by the system, so they cannot use the renderer dictionaries.
+let nativeLanguage = '';
+function nativeText(zhCN, vi) {
+  return /^vi\b/i.test(nativeLanguage || app.getLocale?.() || '') ? vi : zhCN;
+}
+function extractProtocolUrl(argv) {
+  if (!Array.isArray(argv)) return '';
+  return argv.find(arg => typeof arg === 'string' && /^hongguo-drama:\/\//i.test(arg.trim()))?.trim() || '';
+}
 const hasSingleInstanceLock = app.requestSingleInstanceLock();
 if (!hasSingleInstanceLock) app.quit();
-else app.on('second-instance', () => app.emit('activate'));
+else app.on('second-instance', (_event, argv) => {
+  const url = extractProtocolUrl(argv);
+  if (url) {
+    if (typeof strategyHub !== 'undefined' && strategyHub) void strategyHub.handleProtocolUrl(url);
+    else pendingProtocolUrl = url;
+  }
+  app.emit('activate');
+});
+app.on?.('open-url', (event, url) => {
+  event?.preventDefault?.();
+  const clean = typeof url === 'string' ? url.trim() : '';
+  if (!/^hongguo-drama:\/\//i.test(clean)) return;
+  if (typeof strategyHub !== 'undefined' && strategyHub) void strategyHub.handleProtocolUrl(clean);
+  else pendingProtocolUrl = clean;
+});
 // Windows 便携版：资料跟随程序目录，移动程序时一起带走。
 // 迁移必须发生在取得单实例锁之后，避免同一便携目录的两个进程互相清理临时文件。
 const { applyPortableDataDir, getPortableDirectory } = require('./src/native/portable-data');
@@ -86,6 +110,7 @@ const { createEpisodePanelController } = require('./src/native/episode-panel');
 const { availableRelease } = require('./src/native/app-update');
 const { createAnnouncementService } = require('./src/native/app-announcements');
 const { createSourcePackService } = require('./src/native/source-pack');
+const { createStrategyHubController } = require('./src/native/strategy-hub-ipc');
 const playbackSourceOrder = require('./src/native/source-order');
 const { fetchPublicDetails } = require('./src/native/public-details');
 const { fetchEpisodeComments } = require('./src/native/episode-comments');
@@ -1959,10 +1984,12 @@ async function runSearchSniff(keyword, options = {}) {
 // ===== 浏览：分类页（含题材筛选与分页）=====
 const BROWSE_CATEGORIES = [
   { slug: 'real-drama', label: '真人剧' },
+  { slug: 'new-drama', label: '新剧' },
   { slug: 'comic-drama', label: '漫剧' },
   { slug: 'ai-drama', label: 'AI剧' },
   { slug: 'comic', label: '漫画' },
   { slug: 'hot-drama', label: '综合热播榜', group: 'rank' },
+  { slug: 'new-drama-rank', label: '新剧榜', group: 'rank' },
   { slug: 'hot-real-drama', label: '真人热播榜', group: 'rank' },
   { slug: 'hot-comic-drama', label: '漫剧热播榜', group: 'rank' },
   { slug: 'hot-ai-drama', label: 'AI 热播榜', group: 'rank' },
@@ -2020,11 +2047,11 @@ ipcMain.handle('pick-custom-sources-import-file', async () => {
   try {
     const { MAX_IMPORT_FILE_BYTES, planCustomSourceImport } = require('./src/native/custom-source-import');
     const selection = await dialog.showOpenDialog(mainWindow, {
-      title: '选择自定义播放源列表文件',
-      buttonLabel: '读取列表',
+      title: nativeText('选择自定义播放源列表文件', 'Chọn tệp danh sách nguồn phát tùy chỉnh'),
+      buttonLabel: nativeText('读取列表', 'Đọc danh sách'),
       filters: [
-        { name: '播放源列表 (JSON / TXT / CSV)', extensions: ['json', 'txt', 'csv'] },
-        { name: '所有文件', extensions: ['*'] },
+        { name: nativeText('播放源列表 (JSON / TXT / CSV)', 'Danh sách nguồn phát (JSON / TXT / CSV)'), extensions: ['json', 'txt', 'csv'] },
+        { name: nativeText('所有文件', 'Tất cả tệp'), extensions: ['*'] },
       ],
       properties: ['openFile'],
     });
@@ -2108,10 +2135,10 @@ ipcMain.handle('export-custom-sources', async () => {
     if (!sources.length) return { success: false, error: '当前没有可导出的自定义播放源' };
     const { serializeCustomSourcesForExport } = require('./src/native/custom-source-import');
     const selection = await dialog.showSaveDialog(mainWindow, {
-      title: '导出自定义播放源列表',
+      title: nativeText('导出自定义播放源列表', 'Xuất danh sách nguồn phát tùy chỉnh'),
       defaultPath: 'hongguo-custom-sources.json',
-      buttonLabel: '导出',
-      filters: [{ name: 'JSON 文件', extensions: ['json'] }],
+      buttonLabel: nativeText('导出', 'Xuất'),
+      filters: [{ name: nativeText('JSON 文件', 'Tệp JSON'), extensions: ['json'] }],
     });
     if (selection.canceled || !selection.filePath) return { success: false, canceled: true };
     await fs.promises.writeFile(selection.filePath, serializeCustomSourcesForExport(sources), 'utf8');
@@ -4656,8 +4683,10 @@ async function fetchDecryptedEpisodeOnce(vid, onProgress, seriesId, playInfo, si
       if (!received || (total && received !== total)) throw mediaTransferError('视频下载不完整，请重试');
       if (playInfo.codec === 'bytevc2') {
         let conversionMeta;
+        const currentSettings = getCurrentSettings();
         await convertBytevc2({ executable: bytevc2Executable, input, output,
-          fastConversion: getCurrentSettings().fast_conversion,
+          fastConversion: currentSettings.fast_conversion,
+          downloadEncoder: currentSettings.download_encoder,
           contentKey: playInfo.contentKey, duration: playInfo.duration, signal, maxBytes,
           onPhase: (phase, meta) => { conversionMeta = meta; onProgress?.(0, received, phase, conversionNotice(meta)); },
           getPriority: () => [...onlineSessions.values()].some(session => session.vid === String(vid) && !session.prefetch) ? 2 : 1,
@@ -6106,8 +6135,10 @@ ipcMain.handle('download-series-to-nas', async (_event, seriesId, quality, optio
     const entry = seriesRegistry.find(item => String(item.series_id) === sid);
     if (!entry?.episodes?.length) return { success: false, error: '未找到该剧档案，请先打开剧集' };
     const selection = await dialog.showOpenDialog(mainWindow, {
-      title: options.createFolder === true ? '选择 NAS 保存位置，将自动创建剧名文件夹' : '选择已挂载的 NAS 共享文件夹',
-      buttonLabel: '保存到此目录', properties: ['openDirectory'],
+      title: options.createFolder === true
+        ? nativeText('选择 NAS 保存位置，将自动创建剧名文件夹', 'Chọn nơi lưu trên NAS, sẽ tự tạo thư mục theo tên phim')
+        : nativeText('选择已挂载的 NAS 共享文件夹', 'Chọn thư mục chia sẻ NAS đã kết nối'),
+      buttonLabel: nativeText('保存到此目录', 'Lưu vào thư mục này'), properties: ['openDirectory'],
     });
     if (selection.canceled || !selection.filePaths?.[0]) return { success: false, canceled: true };
     const folderName = `${sanitizeFolderName(entry.series_title) || '未命名短剧'}-${createHash('sha256').update(sid).digest('hex').slice(0, 12)}`;
@@ -6236,6 +6267,7 @@ const historyService = createHistoryService({
   hongguo,
   Notification,
   getSettings: getCurrentSettings,
+  nativeText,
   getSeriesRegistry: () => seriesRegistry,
   upsertSeriesRegistry,
   saveSeriesRegistry,
@@ -7261,28 +7293,32 @@ ipcMain.handle('set-announcement-preferences', (_event, patch) => {
 
 // ===== 动态取源策略：签名包热更新，只允许声明式官方请求配置 =====
 let appSourcePacks = null;
+let strategyHub = null;
 function sourcePackUnavailable() {
   return { success: false, error: '动态取源服务尚未初始化，请稍后重试' };
 }
-ipcMain.handle('get-source-pack-status', () => appSourcePacks?.status() || sourcePackUnavailable());
+function formatSourcePackStatus(status) {
+  return strategyHub ? strategyHub.decorateSourcePackStatus(status) : status;
+}
+ipcMain.handle('get-source-pack-status', () => (appSourcePacks ? formatSourcePackStatus(appSourcePacks.status()) : sourcePackUnavailable()));
 ipcMain.handle('set-source-pack-enabled', async (_event, enabled) => {
   if (!appSourcePacks) return sourcePackUnavailable();
-  const result = await appSourcePacks.setEnabled(enabled !== false);
+  const result = formatSourcePackStatus(await appSourcePacks.setEnabled(enabled !== false));
   sendToRenderer('source-pack-status', result);
   return result;
 });
 ipcMain.handle('check-source-pack', async () => {
   if (!appSourcePacks) return sourcePackUnavailable();
   if (proxyStartupFallback) {
-    return { ...appSourcePacks.status(), success: false, error: '请先修复或明确关闭代理。' };
+    return { ...formatSourcePackStatus(appSourcePacks.status()), success: false, error: '请先修复或明确关闭代理。' };
   }
-  const result = await appSourcePacks.check({ force: true });
+  const result = formatSourcePackStatus(await appSourcePacks.check({ force: true }));
   sendToRenderer('source-pack-status', result);
   return result;
 });
 ipcMain.handle('rollback-source-pack', async () => {
   if (!appSourcePacks) return sourcePackUnavailable();
-  const result = await appSourcePacks.rollback();
+  const result = formatSourcePackStatus(await appSourcePacks.rollback());
   sendToRenderer('source-pack-status', result);
   return result;
 });
@@ -7395,32 +7431,55 @@ ipcMain.handle('rotate-device-fingerprint', async (event) => {
   }
 });
 
+async function collectLocalPlayDiagnostics() {
+  let ffmpegInfo = null;
+  try {
+    const ffmpegPath = resolveFfmpeg('ffmpeg');
+    if (ffmpegPath) {
+      const isBundled = (process.resourcesPath && ffmpegPath.startsWith(process.resourcesPath))
+        || ffmpegPath.includes('app.asar.unpacked')
+        || ffmpegPath.includes(`${path.sep}bin${path.sep}`);
+      ffmpegInfo = { ffmpeg: ffmpegPath, source: isBundled ? '内置组件' : '系统环境' };
+    }
+  } catch (_) {}
+  let gpuStatus = {};
+  try { gpuStatus = app.getGPUFeatureStatus?.() || {}; } catch (_) {}
+  return diagnoseLocalPlay({
+    settings: getCurrentSettings(),
+    gpuStatus,
+    ffmpegInfo,
+    hevcCache: sqliteStore?.getKV('hevc_cache') || null,
+    streamStats: mediaStreamCache.getStats(),
+    sqliteStatus: sqliteStore?.getStatus() || null,
+  });
+}
+
 ipcMain.handle('diagnose-local-play', async () => {
   try {
-    let ffmpegInfo = null;
-    try {
-      const ffmpegPath = resolveFfmpeg('ffmpeg');
-      if (ffmpegPath) {
-        const isBundled = (process.resourcesPath && ffmpegPath.startsWith(process.resourcesPath))
-          || ffmpegPath.includes('app.asar.unpacked')
-          || ffmpegPath.includes(`${path.sep}bin${path.sep}`);
-        ffmpegInfo = { ffmpeg: ffmpegPath, source: isBundled ? '内置组件' : '系统环境' };
-      }
-    } catch (_) {}
-    let gpuStatus = {};
-    try { gpuStatus = app.getGPUFeatureStatus?.() || {}; } catch (_) {}
-    return await diagnoseLocalPlay({
-      settings: getCurrentSettings(),
-      gpuStatus,
-      ffmpegInfo,
-      hevcCache: sqliteStore?.getKV('hevc_cache') || null,
-      streamStats: mediaStreamCache.getStats(),
-      sqliteStatus: sqliteStore?.getStatus() || null,
-    });
+    return await collectLocalPlayDiagnostics();
   } catch (error) {
     return { success: false, error: safeErrorText(error, '诊断失败') };
   }
 });
+
+strategyHub = createStrategyHubController({
+  ipcMain,
+  dialog,
+  nativeText,
+  store,
+  hongguo,
+  appVersion: APP_VERSION,
+  getMainWindow: () => mainWindow,
+  isTrustedSender: (event, win) => rendererSecurity.isTrustedSender(event, win),
+  sendToRenderer,
+  getCurrentSettings,
+  getLocalDiagnostics: collectLocalPlayDiagnostics,
+  pickPlaybackTestSample,
+  getSourcePackService: () => appSourcePacks,
+  getProxyStartupFallback: () => proxyStartupFallback,
+  clearHongguoSourceBackoff,
+});
+strategyHub.registerIpc();
 
 ipcMain.handle('fix-loopback-proxy', async (event) => {
   if (!mainWindow || event.sender !== mainWindow.webContents || event.senderFrame !== mainWindow.webContents.mainFrame) return { success: false, error: 'Window unavailable' };
@@ -7504,46 +7563,47 @@ ipcMain.handle('sqlite-pending-flush', async (event) => {
 });
 
 function applyInterfaceLanguage(language) {
-  const label = (zhCN, en, zhTW = zhCN) => language === 'en' ? en : language === 'zh-TW' ? zhTW : zhCN;
-  const appName = label(APP_TITLE, IS_PREVIEW ? 'Hongguo Drama Preview' : 'Hongguo Drama', IS_PREVIEW ? '紅果短劇預覽版' : '紅果短劇');
+  nativeLanguage = language;
+  const label = (zhCN, en, zhTW = zhCN, vi = en) => language === 'en' ? en : language === 'zh-TW' ? zhTW : language === 'vi' ? vi : zhCN;
+  const appName = label(APP_TITLE, IS_PREVIEW ? 'Hongguo Drama Preview' : 'Hongguo Drama', IS_PREVIEW ? '紅果短劇預覽版' : '紅果短劇', IS_PREVIEW ? 'Hồng Quả (dùng thử)' : 'Hồng Quả');
   if (mainWindow && !mainWindow.isDestroyed()) mainWindow.setTitle?.(appName);
   if (typeof desktopUx !== 'undefined') desktopUx?.setInterfaceLanguage?.(language);
   if (process.platform !== 'darwin') return;
   Menu.setApplicationMenu(Menu.buildFromTemplate([
     { label: appName, submenu: [
-      { role: 'about', label: label(`关于${APP_TITLE}`, `About ${appName}`, `關於${appName}`) },
+      { role: 'about', label: label(`关于${APP_TITLE}`, `About ${appName}`, `關於${appName}`, `Giới thiệu ${appName}`) },
       { type: 'separator' },
-      { role: 'services', label: label('服务', 'Services', '服務') },
+      { role: 'services', label: label('服务', 'Services', '服務', 'Dịch vụ') },
       { type: 'separator' },
-      { role: 'hide', label: label('隐藏', 'Hide', '隱藏') },
-      { role: 'hideOthers', label: label('隐藏其他应用', 'Hide Others', '隱藏其他應用程式') },
-      { role: 'unhide', label: label('显示全部', 'Show All', '顯示全部') },
+      { role: 'hide', label: label('隐藏', 'Hide', '隱藏', 'Ẩn') },
+      { role: 'hideOthers', label: label('隐藏其他应用', 'Hide Others', '隱藏其他應用程式', 'Ẩn ứng dụng khác') },
+      { role: 'unhide', label: label('显示全部', 'Show All', '顯示全部', 'Hiện tất cả') },
       { type: 'separator' },
-      { role: 'quit', label: label('退出', 'Quit', '結束') },
+      { role: 'quit', label: label('退出', 'Quit', '結束', 'Thoát') },
     ] },
-    { label: label('编辑', 'Edit', '編輯'), submenu: [
-      { role: 'undo', label: label('撤销', 'Undo', '還原') }, { role: 'redo', label: label('重做', 'Redo', '重做') },
+    { label: label('编辑', 'Edit', '編輯', 'Sửa'), submenu: [
+      { role: 'undo', label: label('撤销', 'Undo', '還原', 'Hoàn tác') }, { role: 'redo', label: label('重做', 'Redo', '重做', 'Làm lại') },
       { type: 'separator' },
-      { role: 'cut', label: label('剪切', 'Cut', '剪下') }, { role: 'copy', label: label('复制', 'Copy', '複製') },
-      { role: 'paste', label: label('粘贴', 'Paste', '貼上') }, { role: 'selectAll', label: label('全选', 'Select All', '全選') },
+      { role: 'cut', label: label('剪切', 'Cut', '剪下', 'Cắt') }, { role: 'copy', label: label('复制', 'Copy', '複製', 'Sao chép') },
+      { role: 'paste', label: label('粘贴', 'Paste', '貼上', 'Dán') }, { role: 'selectAll', label: label('全选', 'Select All', '全選', 'Chọn tất cả') },
     ] },
-    { label: label('视图', 'View', '檢視'), submenu: [
-      { label: label('实际大小', 'Actual Size', '實際大小'), accelerator: 'CmdOrCtrl+0', click: () => changeMainWindowZoom('reset') },
-      { label: label('放大', 'Zoom In', '放大'), accelerator: 'CmdOrCtrl+Plus', click: () => changeMainWindowZoom('in') },
-      { label: label('缩小', 'Zoom Out', '縮小'), accelerator: 'CmdOrCtrl+-', click: () => changeMainWindowZoom('out') },
-      { type: 'separator' }, { role: 'togglefullscreen', label: label('全屏', 'Full Screen', '全螢幕') },
+    { label: label('视图', 'View', '檢視', 'Xem'), submenu: [
+      { label: label('实际大小', 'Actual Size', '實際大小', 'Cỡ gốc'), accelerator: 'CmdOrCtrl+0', click: () => changeMainWindowZoom('reset') },
+      { label: label('放大', 'Zoom In', '放大', 'Phóng to'), accelerator: 'CmdOrCtrl+Plus', click: () => changeMainWindowZoom('in') },
+      { label: label('缩小', 'Zoom Out', '縮小', 'Thu nhỏ'), accelerator: 'CmdOrCtrl+-', click: () => changeMainWindowZoom('out') },
+      { type: 'separator' }, { role: 'togglefullscreen', label: label('全屏', 'Full Screen', '全螢幕', 'Toàn màn hình') },
     ] },
-    { label: label('窗口', 'Window', '視窗'), submenu: [
-      { role: 'minimize', label: label('最小化', 'Minimize', '最小化') }, { role: 'close', label: label('关闭窗口', 'Close Window', '關閉視窗') },
+    { label: label('窗口', 'Window', '視窗', 'Cửa sổ'), submenu: [
+      { role: 'minimize', label: label('最小化', 'Minimize', '最小化', 'Thu nhỏ cửa sổ') }, { role: 'close', label: label('关闭窗口', 'Close Window', '關閉視窗', 'Đóng cửa sổ') },
       { type: 'separator' },
-      { label: label('回到主窗口', 'Return to Main Window', '回到主視窗'), accelerator: 'CmdOrCtrl+1', click: () => app.emit('activate') },
-      { label: label('退出隐身小窗', 'Exit Mini Window', '離開隱身小窗'), click: () => { stealth.setEnabled(false); syncMainWindowScale(); } },
+      { label: label('回到主窗口', 'Return to Main Window', '回到主視窗', 'Về cửa sổ chính'), accelerator: 'CmdOrCtrl+1', click: () => app.emit('activate') },
+      { label: label('退出隐身小窗', 'Exit Mini Window', '離開隱身小窗', 'Thoát cửa sổ nhỏ'), click: () => { stealth.setEnabled(false); syncMainWindowScale(); } },
     ] },
   ]));
 }
 
 ipcMain.handle('set-interface-language', (_event, language) => {
-  if (!['zh-CN', 'zh-TW', 'en'].includes(language)) return { success: false, error: 'Unsupported interface language' };
+  if (!['zh-CN', 'zh-TW', 'en', 'vi'].includes(language)) return { success: false, error: 'Unsupported interface language' };
   applyInterfaceLanguage(language);
   return { success: true };
 });
@@ -7630,7 +7690,7 @@ const desktopUx = createDesktopUxController({
     return state?.enabled ? state.accelerator : '';
   },
   getWindowLayout: () => windowLayout,
-  getAppTitle: (lang) => (lang === 'en' ? (IS_PREVIEW ? 'Hongguo Drama Preview' : 'Hongguo Drama') : lang === 'zh-TW' ? (IS_PREVIEW ? '紅果短劇預覽版' : '紅果短劇') : APP_TITLE),
+  getAppTitle: (lang) => (lang === 'en' ? (IS_PREVIEW ? 'Hongguo Drama Preview' : 'Hongguo Drama') : lang === 'zh-TW' ? (IS_PREVIEW ? '紅果短劇預覽版' : '紅果短劇') : lang === 'vi' ? (IS_PREVIEW ? 'Hồng Quả (dùng thử)' : 'Hồng Quả') : APP_TITLE),
   onPortraitFitApply: ({ previousBounds, previousLayout, bounds }) => {
     const win = mainWindow;
     if (!win || win.isDestroyed()) return;
@@ -7744,6 +7804,7 @@ ipcMain.handle('set-boss-key', (_event, value) => {
   return result;
 });
 app.on('will-quit', () => {
+  strategyHub?.dispose?.();
   clearGroupMovies();
   bossKey.dispose();
   desktopUx.dispose();
@@ -7913,6 +7974,7 @@ function createWindow() {
   });
   mainWindow.webContents.once('did-finish-load', () => {
     if (storageError) sendToRenderer('storage-error', storageError);
+    strategyHub?.flushPendingDraft?.();
   });
 
   // 开发模式加载 vite dev server，生产模式加载打包产物
@@ -7958,9 +8020,9 @@ function ensureBackgroundSchedules() {
   if (proxyStartupFallback) return;
   if (appSourcePacks && !sourcePackTimerStarted) {
     sourcePackTimerStarted = true;
-    void appSourcePacks.check().then(result => sendToRenderer('source-pack-status', result)).catch(() => {});
+    void appSourcePacks.check().then(result => sendToRenderer('source-pack-status', formatSourcePackStatus(result))).catch(() => {});
     setInterval(() => {
-      if (!proxyStartupFallback) void appSourcePacks.check().then(result => sendToRenderer('source-pack-status', result)).catch(() => {});
+      if (!proxyStartupFallback) void appSourcePacks.check().then(result => sendToRenderer('source-pack-status', formatSourcePackStatus(result))).catch(() => {});
     }, 6 * 60 * 60 * 1000).unref();
   }
   if (!watchHistoryTimerStarted) {
@@ -8024,6 +8086,22 @@ if (hasSingleInstanceLock) app.whenReady().then(async () => {
     } catch (error) {
       console.warn('[SourcePack] 内置动态取源包不可用:', error.message);
     }
+    strategyHub?.restoreSavedOverride?.();
+
+    if (typeof app.setAsDefaultProtocolClient === 'function' && !IS_PREVIEW) {
+      try {
+        if (process.defaultApp && process.argv.length >= 2) {
+          app.setAsDefaultProtocolClient('hongguo-drama', process.execPath, [path.resolve(process.argv[1])]);
+        } else {
+          app.setAsDefaultProtocolClient('hongguo-drama');
+        }
+      } catch (_) {}
+    }
+    const launchProtocolUrl = pendingProtocolUrl || extractProtocolUrl(process.argv);
+    if (launchProtocolUrl) {
+      pendingProtocolUrl = '';
+      void strategyHub?.handleProtocolUrl?.(launchProtocolUrl);
+    }
 
     app.on('activate', () => {
       if (bossKey.hidden && bossKey.restore()) return;
@@ -8037,7 +8115,8 @@ if (hasSingleInstanceLock) app.whenReady().then(async () => {
 
     if (process.platform === 'darwin') {
       app.setAboutPanelOptions?.({ applicationVersion: APP_VERSION.replace(/^(\d+\.\d+)\.0$/, '$1'), version: '' });
-      applyInterfaceLanguage(/^zh(?:[-_.@]|$)/i.test(app.getPreferredSystemLanguages?.()[0] || app.getLocale()) ? 'zh-CN' : 'en');
+      const systemLanguage = app.getPreferredSystemLanguages?.()[0] || app.getLocale();
+      applyInterfaceLanguage(/^zh(?:[-_.@]|$)/i.test(systemLanguage) ? 'zh-CN' : /^vi(?:[-_.@]|$)/i.test(systemLanguage) ? 'vi' : 'en');
     }
     // Warm the official-host trusted DNS cache before the first catalog card request.
     // This is best-effort and must never block startup or a user action.
@@ -8052,10 +8131,13 @@ if (hasSingleInstanceLock) app.whenReady().then(async () => {
         try {
           dialog.showMessageBox(mainWindow, {
             type: 'warning',
-            title: `${APP_TITLE} 网络代理`,
-            message: '上次保存的代理配置无法生效，已临时使用直连启动。',
-            detail: `自动续下载、追剧刷新和浏览页自动请求已暂停，避免绕过你设置的代理。${proxyStartup.fallbackError ? `\n临时直连也失败：${proxyStartup.fallbackError}` : ''}\n请在设置中修复代理，或明确关闭代理后保存。`,
-            buttons: ['知道了'],
+            title: nativeText(`${APP_TITLE} 网络代理`, 'Hồng Quả - Proxy mạng'),
+            message: nativeText('上次保存的代理配置无法生效，已临时使用直连启动。', 'Cấu hình proxy đã lưu không dùng được, tạm thời khởi động bằng kết nối trực tiếp.'),
+            detail: nativeText(
+              `自动续下载、追剧刷新和浏览页自动请求已暂停，避免绕过你设置的代理。${proxyStartup.fallbackError ? `\n临时直连也失败：${proxyStartup.fallbackError}` : ''}\n请在设置中修复代理，或明确关闭代理后保存。`,
+              `Đã tạm dừng tự tải tiếp, làm mới phim theo dõi và các yêu cầu tự động ở trang duyệt phim để không bỏ qua proxy bạn đã đặt.${proxyStartup.fallbackError ? `\nKết nối trực tiếp tạm thời cũng thất bại: ${proxyStartup.fallbackError}` : ''}\nHãy sửa proxy trong Cài đặt, hoặc tắt hẳn proxy rồi lưu.`,
+            ),
+            buttons: [nativeText('知道了', 'Đã hiểu')],
             noLink: true,
           }).catch(() => {});
         } catch (_) { /* 无窗口环境忽略 */ }
@@ -8066,7 +8148,7 @@ if (hasSingleInstanceLock) app.whenReady().then(async () => {
   } catch (error) {
     console.error(`[Startup] ${startupStage}失败:`, safeErrorText(error?.message || String(error || '')));
     try {
-      dialog.showErrorBox(`${APP_TITLE}启动失败`, `未能完成${startupStage}。请退出后重试；若仍失败，请将此提示反馈给开发者。已有资料不会被清空。`);
+      dialog.showErrorBox(nativeText(`${APP_TITLE}启动失败`, 'Hồng Quả không khởi động được'), nativeText(`未能完成${startupStage}。请退出后重试；若仍失败，请将此提示反馈给开发者。已有资料不会被清空。`, 'Chưa khởi động xong. Hãy thoát rồi thử lại; nếu vẫn lỗi, hãy gửi thông báo này cho nhà phát triển. Dữ liệu hiện có không bị xóa.'));
     } finally { app.quit(); }
   }
 });
@@ -8076,6 +8158,7 @@ app.on('window-all-closed', () => {
 });
 
 app.on('before-quit', event => {
+  strategyHub?.dispose?.();
   casting.close();
   if (quitCleanup) { event.preventDefault(); return; }
   const jobs = [...compatPreparing.values()];
@@ -8089,7 +8172,7 @@ app.on('before-quit', event => {
   if (downloading) {
     try { pauseAllTasks(); }
     catch (_) {
-      dialog.showErrorBox('退出未完成', '无法保存下载暂停状态，已取消本次退出。请检查本地存储后重试。');
+      dialog.showErrorBox(nativeText('退出未完成', 'Chưa thoát được'), nativeText('无法保存下载暂停状态，已取消本次退出。请检查本地存储后重试。', 'Không lưu được trạng thái tạm dừng tải, đã hủy lần thoát này. Hãy kiểm tra bộ nhớ trên máy rồi thử lại.'));
       return;
     }
   }
@@ -8109,7 +8192,7 @@ app.on('before-quit', event => {
     clearTimeout(timer);
     quitCleanup = null;
     if (completed) { try { sqliteStore?.close(); } catch (_) {} app.quit(); }
-    else dialog.showErrorBox('退出未完成', '任务清理超过 10 秒，已取消本次退出。应用未强制关闭，原始分集保留；任务仍在收尾，请稍后再次退出。');
+    else dialog.showErrorBox(nativeText('退出未完成', 'Chưa thoát được'), nativeText('任务清理超过 10 秒，已取消本次退出。应用未强制关闭，原始分集保留；任务仍在收尾，请稍后再次退出。', 'Dọn dẹp tác vụ quá 10 giây, đã hủy lần thoát này. Ứng dụng không bị buộc đóng, các tập gốc được giữ lại; tác vụ vẫn đang kết thúc, hãy thoát lại sau.'));
   });
 });
 
