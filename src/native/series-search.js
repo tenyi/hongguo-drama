@@ -1,15 +1,193 @@
 const { seasonTitle, sourceOf, findSequels, findPrequels, findSeriesSeasons } = require('./watch-history');
 
 const normalizeTitle = title => String(title || '').normalize('NFKC').toLowerCase().replace(/[\s\p{P}\p{S}]+/gu, '');
-const score = (title, keyword) => !keyword ? 2 : title === keyword ? 0 : title.includes(keyword) ? 1 : 2;
-function rankedUnique(results, keyword) {
-  const seen = new Set(), normalized = normalizeTitle(keyword);
-  return results.filter(item => {
-    if (!item?.series_id || !item.series_title) return false;
+
+function matchScore(title, keywordNorm, baseNorm) {
+  if (!keywordNorm) return 2;
+  const titleNorm = normalizeTitle(title);
+  if (!titleNorm) return 2;
+  if (titleNorm === keywordNorm) return 0;
+  if (titleNorm.includes(keywordNorm)) return 1;
+  if (baseNorm && baseNorm.length >= 2) {
+    const parsed = seasonTitle(title);
+    const titleBaseNorm = normalizeTitle(parsed.base);
+    if (titleBaseNorm === baseNorm || titleNorm.includes(baseNorm)
+      || (titleBaseNorm && baseNorm.includes(titleBaseNorm) && titleBaseNorm.length >= 2)) {
+      return 1;
+    }
+  }
+  return 2;
+}
+
+function parseChineseSeasonNumeral(raw) {
+  const digits = { 一: 1, 二: 2, 两: 2, 三: 3, 四: 4, 五: 5, 六: 6, 七: 7, 八: 8, 九: 9 };
+  if (/^[二三四五六七八九]$/.test(raw)) return digits[raw];
+  if (raw === '十') return 10;
+  const tens = raw.match(/^([二三])?十([一二三四五六七八九])?$/);
+  if (!tens) return null;
+  const num = (tens[1] ? digits[tens[1]] : 1) * 10 + (tens[2] ? digits[tens[2]] : 0);
+  return num >= 2 && num <= 30 ? num : null;
+}
+
+function parseTrailingBareSeason(rawTitle) {
+  const text = String(rawTitle || '').normalize('NFKC').replace(/\s+/g, '').toLowerCase();
+  const parsed = seasonTitle(text);
+  if (parsed.invalid || parsed.explicit) return null;
+  const arabic = text.match(/^(.*[^\da-z])(\d{1,2})$/i);
+  if (arabic) {
+    const prefixNorm = normalizeTitle(arabic[1]);
+    const num = Number(arabic[2]);
+    if (prefixNorm.length >= 2 && Number.isSafeInteger(num) && num >= 2 && num <= 30) {
+      return { prefixNorm, num };
+    }
+  }
+  const chinese = text.match(/^(.*?)([二三四五六七八九十]{1,3})$/);
+  if (chinese) {
+    const prefixNorm = normalizeTitle(chinese[1]);
+    const num = parseChineseSeasonNumeral(chinese[2]);
+    if (prefixNorm.length >= 2 && num !== null) {
+      return { prefixNorm, num };
+    }
+  }
+  return null;
+}
+
+function resolveFamilySeasonMap(items) {
+  const parsedList = items.map(item => {
+    const id = String(item?.series_id || '');
+    const title = String(item?.series_title || '');
+    const parsed = seasonTitle(title);
+    const normBase = parsed.base && !parsed.invalid ? normalizeTitle(parsed.base) : '';
+    const trailing = !parsed.explicit && !parsed.invalid ? parseTrailingBareSeason(title) : null;
+    return { id, parsed, normBase, trailing };
+  });
+  const explicitBases = new Set();
+  const plainBases = new Set();
+  const prefixCounts = new Map();
+  for (const entry of parsedList) {
+    if (entry.parsed.invalid || !entry.normBase) continue;
+    if (entry.parsed.explicit) explicitBases.add(entry.normBase);
+    else plainBases.add(entry.normBase);
+    if (entry.trailing) {
+      prefixCounts.set(entry.trailing.prefixNorm, (prefixCounts.get(entry.trailing.prefixNorm) || 0) + 1);
+    }
+  }
+  const seasonById = new Map();
+  let hasNumberedSeason = false;
+  for (const entry of parsedList) {
+    if (!entry.id) continue;
+    let season = 1;
+    let explicitOrPaired = false;
+    if (entry.parsed.invalid) {
+      season = 1;
+    } else if (entry.parsed.explicit) {
+      season = entry.parsed.season;
+      explicitOrPaired = true;
+    } else if (entry.normBase && explicitBases.has(entry.normBase)) {
+      season = 1;
+      explicitOrPaired = true;
+    } else if (
+      entry.trailing
+      && (plainBases.has(entry.trailing.prefixNorm) || (prefixCounts.get(entry.trailing.prefixNorm) || 0) >= 2)
+    ) {
+      season = entry.trailing.num;
+      explicitOrPaired = true;
+    } else {
+      season = entry.parsed.season;
+    }
+    if (explicitOrPaired && season > 1) hasNumberedSeason = true;
+    seasonById.set(entry.id, season);
+  }
+  return { seasonById, hasNumberedSeason };
+}
+
+function rankedUnique(results, keyword, familyById = new Map()) {
+  const keywordNorm = normalizeTitle(keyword);
+  const parsedKeyword = seasonTitle(keyword);
+  const baseNorm = parsedKeyword.base && !parsedKeyword.invalid ? normalizeTitle(parsedKeyword.base) : '';
+  const deduped = [];
+  const byId = new Map();
+  for (const item of results) {
+    if (!item?.series_id || !item.series_title) continue;
     const id = String(item.series_id);
-    if (seen.has(id)) return false;
-    seen.add(id); return true;
-  }).sort((a, b) => score(normalizeTitle(a.series_title), normalized) - score(normalizeTitle(b.series_title), normalized));
+    const existing = byId.get(id);
+    if (existing) {
+      if (!existing.cover && item.cover) existing.cover = item.cover;
+      if (!existing.episode_count && item.episode_count) existing.episode_count = item.episode_count;
+      if (!existing.rating && item.rating) existing.rating = item.rating;
+      if (!existing.heat && item.heat) existing.heat = item.heat;
+      if (!existing.description && item.description) existing.description = item.description;
+      if ((!existing.tags || !existing.tags.length) && Array.isArray(item.tags) && item.tags.length) existing.tags = item.tags;
+      if (item.same_series) existing.same_series = true;
+      continue;
+    }
+    const copy = { ...item, series_id: id };
+    byId.set(id, copy);
+    deduped.push(copy);
+  }
+
+  const familyStats = new Map();
+  const familyMembers = new Map();
+  deduped.forEach((item, index) => {
+    const id = item.series_id;
+    const itemScore = matchScore(item.series_title, keywordNorm, baseNorm);
+    const familyId = familyById.get(id) || '';
+    if (familyId) {
+      const current = familyStats.get(familyId) || { score: 2, firstIndex: index, count: 0 };
+      current.score = Math.min(current.score, itemScore);
+      current.firstIndex = Math.min(current.firstIndex, index);
+      current.count += 1;
+      familyStats.set(familyId, current);
+      const members = familyMembers.get(familyId) || [];
+      members.push(item);
+      familyMembers.set(familyId, members);
+    }
+  });
+  const familySeasonMaps = new Map();
+  for (const [familyId, members] of familyMembers.entries()) {
+    if (members.length > 1) familySeasonMaps.set(familyId, resolveFamilySeasonMap(members).seasonById);
+  }
+
+  const decorated = deduped.map((item, index) => {
+    const id = item.series_id;
+    const itemScore = matchScore(item.series_title, keywordNorm, baseNorm);
+    const familyId = familyById.get(id) || '';
+    const stats = familyId ? familyStats.get(familyId) : null;
+    const inMultiSeasonFamily = Boolean(stats && stats.count > 1);
+    const groupScore = inMultiSeasonFamily ? stats.score : itemScore;
+    const groupOrder = inMultiSeasonFamily ? stats.firstIndex : index;
+    const seasonNum = inMultiSeasonFamily ? (familySeasonMaps.get(familyId)?.get(id) || 1) : 1;
+    const enriched = inMultiSeasonFamily
+      ? {
+          ...item,
+          same_series: true,
+          series_family_id: familyId,
+          season_number: seasonNum,
+          season_count: stats.count,
+          ...(groupScore <= 1 ? { series_group_relevance: groupScore } : {}),
+        }
+      : item;
+    return {
+      item: enriched,
+      index,
+      familyId: inMultiSeasonFamily ? familyId : `single:${id}`,
+      groupScore,
+      groupOrder,
+      seasonNum,
+    };
+  });
+
+  decorated.sort((left, right) => {
+    if (left.groupScore !== right.groupScore) return left.groupScore - right.groupScore;
+    if (left.familyId === right.familyId) {
+      if (left.seasonNum !== right.seasonNum) return left.seasonNum - right.seasonNum;
+      return left.index - right.index;
+    }
+    if (left.groupOrder !== right.groupOrder) return left.groupOrder - right.groupOrder;
+    return left.index - right.index;
+  });
+
+  return decorated.map(entry => entry.item);
 }
 
 function seasonQueries(base, season, unit = '季') {
@@ -20,15 +198,120 @@ function seasonQueries(base, season, unit = '季') {
   return [`${base}第${chinese}${suffix}`, `${base}第${season}${suffix}`];
 }
 
-// One primary search plus at most two supplements; never recursively expand upstream results.
-async function searchSeries(keyword, search, knownSeries = [], { afterSeason = 1, beforeSeason = 0, seasonUnit = '季', deadline = 0 } = {}) {
+function pickExpansionSeeds(results, keyword, limit = 3) {
+  const keywordNorm = normalizeTitle(keyword);
+  const parsedKeyword = seasonTitle(keyword);
+  const baseNorm = parsedKeyword.base && !parsedKeyword.invalid ? normalizeTitle(parsedKeyword.base) : '';
+  const scored = results
+    .filter(item => item?.series_id && item.series_title && sourceOf(String(item.series_id)) === 'hongguo')
+    .map((item, index) => ({
+      item,
+      index,
+      score: matchScore(item.series_title, keywordNorm, baseNorm),
+      baseKey: seasonTitle(item.series_title).base || normalizeTitle(item.series_title),
+    }))
+    .sort((left, right) => (left.score - right.score) || (left.index - right.index));
+
+  // Only expand title-relevant hits; never fan out unrelated results into multi-season families.
+  const pool = scored.filter(entry => entry.score <= 1);
+  const primary = [];
+  const secondary = [];
+  const seenIds = new Set();
+  const seenBases = new Set();
+
+  for (const entry of pool) {
+    const id = String(entry.item.series_id);
+    if (seenIds.has(id)) continue;
+    seenIds.add(id);
+    if (!seenBases.has(entry.baseKey) && primary.length < 2) {
+      seenBases.add(entry.baseKey);
+      primary.push(entry.item);
+    } else if (primary.length + secondary.length < limit) {
+      secondary.push(entry.item);
+    }
+    if (primary.length + secondary.length >= limit) break;
+  }
+  return { primary, secondary };
+}
+
+async function expandResultSeasons(primaryResults, keyword, expandSeasons, deadline) {
+  const familyById = new Map();
+  const expandedItems = [];
+  let expandedCount = 0;
+  let expandedMatchesQuery = false;
+  if (typeof expandSeasons !== 'function' || !primaryResults.length) {
+    return { familyById, expandedItems, expandedCount, expandedMatchesQuery };
+  }
+  const { primary, secondary } = pickExpansionSeeds(primaryResults, keyword, 3);
+  if (!primary.length) return { familyById, expandedItems, expandedCount, expandedMatchesQuery };
+
+  const expandBudget = deadline ? Math.min(deadline, Date.now() + 3500) : Date.now() + 3500;
+  if (expandBudget - Date.now() < 400) return { familyById, expandedItems, expandedCount, expandedMatchesQuery };
+
+  const parsedKeyword = seasonTitle(keyword);
+  const keywordNorm = normalizeTitle(keyword);
+  const queryBaseNorm = parsedKeyword.base && !parsedKeyword.invalid ? normalizeTitle(parsedKeyword.base) : '';
+  const coveredIds = new Set();
+  const registerFamily = (seed, siblings) => {
+    const seedId = String(seed.series_id);
+    const otherSiblings = siblings.filter(item => String(item.series_id) !== seedId);
+    if (!otherSiblings.length) return;
+    const memberIds = [seedId, ...otherSiblings.map(item => String(item.series_id))];
+    const existingFamilies = new Set(memberIds.map(id => familyById.get(id)).filter(Boolean));
+    const targetFamily = existingFamilies.values().next().value || seedId;
+    if (existingFamilies.size > 1) {
+      for (const [id, fam] of familyById.entries()) {
+        if (existingFamilies.has(fam)) familyById.set(id, targetFamily);
+      }
+    }
+    for (const memberId of memberIds) {
+      familyById.set(memberId, targetFamily);
+      coveredIds.add(memberId);
+    }
+    expandedItems.push(...otherSiblings);
+    expandedCount += 1;
+    if ([seed, ...otherSiblings].some(item => {
+      const titleNorm = normalizeTitle(item.series_title);
+      const itemBaseNorm = normalizeTitle(seasonTitle(item.series_title).base);
+      return titleNorm === keywordNorm || (queryBaseNorm && itemBaseNorm === queryBaseNorm);
+    })) {
+      expandedMatchesQuery = true;
+    }
+  };
+
+  const runBatch = async batch => {
+    const settled = await Promise.allSettled(
+      batch.map(seed => expandSeasons(String(seed.series_id), { deadline: expandBudget }))
+    );
+    batch.forEach((seed, idx) => {
+      const outcome = settled[idx];
+      if (outcome.status !== 'fulfilled') return;
+      const response = outcome.value;
+      const siblings = Array.isArray(response?.results) ? response.results.filter(item => item?.series_id && item.series_title) : [];
+      if (siblings.length) registerFamily(seed, siblings);
+    });
+  };
+
+  await runBatch(primary);
+  const remaining = secondary.filter(seed => !coveredIds.has(String(seed.series_id)));
+  if (remaining.length && expandBudget - Date.now() >= 400) {
+    await runBatch(remaining);
+  }
+  return { familyById, expandedItems, expandedCount, expandedMatchesQuery };
+}
+
+// One primary search plus official series-season expansion (falling back to at most two season queries).
+async function searchSeries(keyword, search, knownSeries = [], { afterSeason = 1, beforeSeason = 0, seasonUnit = '季', deadline = 0, expandSeasons = null } = {}) {
   const kw = String(keyword || '').trim();
   if (!kw || kw.length > 200) return { success: false, results: [], error: '请输入 1 至 200 字的搜索词' };
   const primary = await search(kw, { fuzzy: true, deadline });
   if (!primary?.success) return primary || { success: false, results: [], error: '搜索暂不可用' };
   const results = [...(primary.results || [])], parsed = seasonTitle(kw);
+  const { familyById, expandedItems, expandedMatchesQuery } = await expandResultSeasons(results, kw, expandSeasons, deadline);
+  if (expandedItems.length) results.push(...expandedItems);
+
   let queries = [];
-  if (parsed.base && !parsed.invalid && parsed.season <= 99) {
+  if (!expandedMatchesQuery && parsed.base && !parsed.invalid && parsed.season <= 99) {
     if (parsed.explicit) {
       if (!results.some(item => normalizeTitle(item.series_title) === normalizeTitle(kw))) queries = [parsed.base];
     } else {
@@ -58,19 +341,101 @@ async function searchSeries(keyword, search, knownSeries = [], { afterSeason = 1
   }
   const supplementError = errors.length ? `补充搜索未完成：${[...new Set(errors)].join('；')}` : '';
   const partialErrors = [primary.error, supplementError].filter(Boolean);
-  return { ...primary, results: rankedUnique(results, kw), ...(partialErrors.length ? { partial: true, error: partialErrors.join('；') } : {}) };
+  return { ...primary, results: rankedUnique(results, kw, familyById), ...(partialErrors.length ? { partial: true, error: partialErrors.join('；') } : {}) };
 }
 
-async function findSeriesSequels(series, localCandidates, search, { localOnly = false, direction = 'next', deadline = 0 } = {}) {
+function buildOfficialSeasonResults(series, candidates, direction) {
+  const currentId = String(series?.series_id || '');
+  const seen = new Set();
+  const deduped = [];
+  for (const item of [series, ...(candidates || [])]) {
+    const id = String(item?.series_id || '');
+    const title = String(item?.series_title || '').trim();
+    if (!id || !title || seen.has(id)) continue;
+    seen.add(id);
+    deduped.push({
+      series_id: id,
+      series_title: title,
+      current: id === currentId,
+      cover: item.cover || '',
+      episode_count: Number(item.episode_count || item.total || 0) || 0,
+    });
+  }
+  const { seasonById, hasNumberedSeason } = resolveFamilySeasonMap(deduped);
+  const merged = deduped.map(item => ({ ...item, season: seasonById.get(item.series_id) || 1 }));
+  const currentSeason = seasonById.get(currentId) || 1;
+  if (direction === 'all') {
+    return {
+      results: merged
+        .sort((left, right) => (left.season - right.season) || (left.current === right.current ? 0 : left.current ? -1 : 1))
+        .slice(0, 50),
+      currentSeason,
+      hasNumberedSeason,
+    };
+  }
+  if (direction === 'prev') {
+    return {
+      results: merged
+        .filter(item => !item.current && item.season < currentSeason)
+        .sort((left, right) => right.season - left.season)
+        .slice(0, 10)
+        .map(item => ({ series_id: item.series_id, series_title: item.series_title })),
+      currentSeason,
+      hasNumberedSeason,
+    };
+  }
+  return {
+    results: merged
+      .filter(item => !item.current && item.season > currentSeason)
+      .sort((left, right) => left.season - right.season)
+      .slice(0, 10)
+      .map(item => ({ series_id: item.series_id, series_title: item.series_title })),
+    currentSeason,
+    hasNumberedSeason,
+  };
+}
+
+async function findSeriesSequels(series, localCandidates, search, { localOnly = false, direction = 'next', deadline = 0, expandSeasons = null } = {}) {
   const isAll = direction === 'all';
   const isPrev = direction === 'prev';
   const parsed = seasonTitle(series?.series_title), source = sourceOf(String(series?.series_id || ''));
   if (!source) return { success: false, results: [], error: `此来源暂不支持${isAll ? '查找同系列多季' : isPrev ? '查找上一季' : '查找下一季'}，请按完整剧名搜索。` };
   if (!parsed.base || parsed.invalid || parsed.season > 99) return { success: false, results: [], error: '剧名或季数无法识别，请按完整剧名搜索。' };
-  if (isPrev && parsed.season <= 1) return { success: true, results: [], candidates: [], atFirstSeason: true };
+  const canTryOfficial = source === 'hongguo' && typeof expandSeasons === 'function';
+  const hasTrailingSeasonHint = canTryOfficial && !parsed.explicit && Boolean(parseTrailingBareSeason(series?.series_title));
+  if (isPrev && parsed.season <= 1 && !hasTrailingSeasonHint) {
+    return { success: true, results: [], candidates: [], atFirstSeason: true };
+  }
   const match = candidates => (isAll ? findSeriesSeasons(series, candidates) : isPrev ? findPrequels(series, candidates) : findSequels(series, candidates));
   const local = match(localCandidates);
   if (localOnly) return { success: true, results: local, candidates: local };
+
+  if (canTryOfficial) {
+    try {
+      const currentId = String(series.series_id);
+      const expanded = await expandSeasons(currentId, { deadline });
+      const otherSeasons = expanded?.success && Array.isArray(expanded.results)
+        ? expanded.results.filter(item => item?.series_id && item.series_title && String(item.series_id) !== currentId)
+        : [];
+      if (otherSeasons.length) {
+        const candidates = [...local, ...otherSeasons];
+        const built = buildOfficialSeasonResults(series, candidates, direction);
+        if (isPrev && built.currentSeason <= 1) {
+          return { success: true, results: [], candidates, atFirstSeason: true };
+        }
+        if (isAll || built.results.length > 0 || built.hasNumberedSeason) {
+          return { success: true, results: built.results, candidates };
+        }
+      }
+    } catch (_) {
+      // Fall back to keyword search below.
+    }
+  }
+
+  if (isPrev && parsed.season <= 1) {
+    return { success: true, results: [], candidates: local, atFirstSeason: true };
+  }
+
   const seasonUnit = /部[）)]?$/.test(String(series?.series_title || '').trim()) ? '部' : '季';
   try {
     const searchOptions = isPrev
